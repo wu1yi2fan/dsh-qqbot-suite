@@ -72,7 +72,7 @@ import { readSemanticLog, semanticRowId } from './semlog.js'
 // 单独一个文件是因为 gate.js 也要用，不能各写一份。
 import { newAssembler, setHostLlm, userMessageOf } from './host.js'
 // 冷场那一轮的「先看图」例外段（标记由 gate.js 的 fireIdle 打，这里只负责拼进系统提示词）。
-import { coldStartAssembly } from './idle.js'
+import { coldStartAssembly, logStampOf } from './idle.js'
 // 群聊放行清单的唯一算法在 guard.js：设置页要显示「实际生效的清单」，
 // 不能在前端或这里再拼一遍（否则改了一边就会对不上）。
 import { groupAllowedTools } from './guard.js'
@@ -91,6 +91,8 @@ const MARK_PATH = '/api/qqbot-suite/semantic/mark'
 const BOT_NAME_PATH = '/api/qqbot-suite/bot-name'
 // 设置页「群健康」：借机器实例自己的 client 发只读请求，不碰 AppSecret。
 const HEALTH_PATH = '/api/qqbot-suite/health'
+// 设置页「冷场 → 立即回复」：现在就对这个群触发一次冷场（不等阈值 / 冷却 / 日上限）。
+const IDLE_FIRE_PATH = '/api/qqbot-suite/idle/fire'
 /** 群健康手动刷新的最小间隔（两个接口都是 30 QPM，一分钟一次留足余量）。 */
 const HEALTH_MIN_INTERVAL_MS = 60_000
 /** 最多查几个群：历史里最近出现过的前 N 个。 */
@@ -1398,7 +1400,14 @@ function loadIdleRecentFile(file) {
   for (const line of lines) {
     try {
       const row = JSON.parse(line)
-      if (row !== null && typeof row === 'object') parsed.push(row)
+      if (row !== null && typeof row === 'object') {
+        // 老记录只有 `at`：按它补一份可读时间，页面就不用「有 time 显示 time、
+        // 没有就退回只有时分秒」——跨天时那两种格式混在一起更容易看错。
+        // `at` 也没有（手工改过 / 早期残留）就给空串：`logStampOf` 会把非有限值
+        // 当「现在」，那会显示成一条时间对的假记录，比不显示更误导。
+        const stamped = Number.isFinite(row.at) ? logStampOf(row.at) : ''
+        parsed.push(typeof row.time === 'string' && row.time !== '' ? row : { ...row, time: stamped })
+      }
     } catch {
       // 坏行跳过：文件正被并发追加 / 上次进程中断都可能留半行
     }
@@ -1467,6 +1476,12 @@ function createSuite(ctx, rawConfig) {
     // 机器人工作区（gate.js 从官方 SessionManager.config.cwd 捕获）。
     // 有值就不再读 profile 的 cordis.patch.yml——那是宿主的配置，只该在保存时写。
     botWorkspace: '',
+    // 工作区的**配置值**（gate.js 从 loader 里官方插件的生效配置 `im-qqbot.cwd` 读来的）。
+    // 运行期观测值要等机器人建立第一个会话才有；在那之前设置页和 guard 都拿它顶上，
+    // 否则「机器人还没回过话」就等于「工作区未知」——2026-11-14 就是这么空了一整天。
+    officialCwd: '',
+    // 设置页「立即回复」的钩子（gate.js 注册）。没装 gate 时是 null。
+    idleHooks: null,
     // 群健康缓存：at = 成功时间，attemptAt = 上次尝试（含失败），用于节流。
     groupHealth: { at: 0, attemptAt: 0, error: '', groups: [] },
   }
@@ -1489,6 +1504,21 @@ function createSuite(ctx, rawConfig) {
       lastError: health.lastError,
       lastAt: health.lastAt,
       okAt: health.okAt,
+    }
+  }
+  /**
+   * 冷场「立即回复」的群候选（gate 提供）。
+   *
+   * 取不到就返回空数组：页面据此把按钮藏起来，而不是点一下报「未知错误」。
+   */
+  const readIdleGroups = () => {
+    const hooks = runtime.idleHooks
+    if (hooks === null || typeof hooks.groups !== 'function') return []
+    try {
+      const list = hooks.groups()
+      return Array.isArray(list) ? list : []
+    } catch {
+      return []
     }
   }
   // 人工标注的样本。启动时读一次，之后只在内存里增删、每次落盘。
@@ -1691,6 +1721,8 @@ function createSuite(ctx, rawConfig) {
     sender: entry.name || '机器人',
     text: entry.text,
     bot: true,
+    // 冷场触发后发出来的回复（见 gate.js: rememberBotText / history.js: botEntry）。
+    ...(entry.cold === true ? { cold: true } : {}),
   })
 
   /**
@@ -1923,6 +1955,47 @@ function createSuite(ctx, rawConfig) {
     botWorkspace() {
       return runtime.botWorkspace
     },
+    /**
+     * 记住工作区的**配置值**（gate.js 在启动时从 loader 里官方插件的生效配置读来）。
+     *
+     * 和 `noteBotWorkspace` 的区别：那个是「机器人现在实际在哪个目录跑」（要等会话
+     * 建立），这个是「官方插件被配置成在哪个目录跑」（进程一起来就有）。
+     * 两者都有时以观测值为准——用户改了配置但没 `/new`，实际还在旧目录。
+     */
+    noteOfficialCwd(cwd) {
+      runtime.officialCwd = typeof cwd === 'string' ? cwd.trim() : ''
+    },
+    /**
+     * 实际生效的工作区：观测值优先，退到配置值。
+     *
+     * 设置页回显、guard 的受管目录、启动日志都读这一个口径——不然「页面显示有目录、
+     * guard 却认为没有」这种分裂迟早出现。
+     */
+    effectiveWorkspace() {
+      return runtime.botWorkspace !== '' ? runtime.botWorkspace : runtime.officialCwd
+    },
+    /** 上面那个值的来源：`observed` / `config` / `''`（都不知道）。页面用来说明口径。 */
+    workspaceSource() {
+      if (runtime.botWorkspace !== '') return 'observed'
+      return runtime.officialCwd !== '' ? 'config' : ''
+    },
+    /** 设置页「立即回复」的钩子（gate 注册；没装 gate 就是 null）。 */
+    setIdleHooks(hooks) {
+      runtime.idleHooks = hooks !== null && typeof hooks === 'object' ? hooks : null
+    },
+    idleHooks() {
+      return runtime.idleHooks
+    },
+    /**
+     * 设置页「立即回复」的群候选。
+     *
+     * 必须从 suite 上暴露：`readIdleGroups` 是 `createSuite` 的闭包变量，
+     * `installRoutes` 在模块顶层，直接调它只会拿到 ReferenceError（HTTP 层兜成 400）。
+     * 这个方法和 `snapshot().idleGroups` 读的是同一份数据，别各写一套。
+     */
+    idleGroups() {
+      return readIdleGroups()
+    },
     /** guard.js 回写「这次建会话时 deny 到底挂上了几个」。 */
     noteDenyResult(result) {
       if (result === null || typeof result !== 'object') return
@@ -1996,12 +2069,17 @@ function createSuite(ctx, rawConfig) {
      */
     noteIdle(entry) {
       if (entry === null || typeof entry !== 'object') return
-      runtime.idleRecent.unshift(entry)
+      // 落盘时随行带一份可读时间：记录里原本只有 `at`（epoch 毫秒），
+      // 直接看 `logs/idle-recent.jsonl` 时没人愿意换算，跨天也分不清先后。
+      const row = typeof entry.time === 'string' && entry.time !== ''
+        ? entry
+        : { ...entry, time: logStampOf(entry.at) }
+      runtime.idleRecent.unshift(row)
       if (runtime.idleRecent.length > RECENT_IDLE_LIMIT) {
         runtime.idleRecent.splice(RECENT_IDLE_LIMIT)
       }
       // 同步落盘：重载 / 重启后由启动回填接上，页面不再「一重载就清空」。
-      appendIdleRecord(paths.idleRecent, entry)
+      appendIdleRecord(paths.idleRecent, row)
     },
     /** 漏判样本现状：条数、样本文件、列表来源（聊天记录文件）。 */
     missStatus() {
@@ -2262,8 +2340,10 @@ function createSuite(ctx, rawConfig) {
         // 只写不比：`writeBotWorkspace` 自己会先读后算，内容没变直接 no-op，
         // 省掉保存前那一趟「为了比而读宿主配置」。
         writeBotWorkspace(paths.patch, workspace)
-        // 刚写的值就是最新值，顺手更新运行期缓存，免得页面还显示旧工作区。
-        runtime.botWorkspace = workspace
+        // 存的是**配置值**，不是观测值：机器人在跑的那份会话还在旧目录
+        // （要 /new 才搬），所以 `botWorkspace` 不能在这里动——否则页面会
+        // 显示一个机器人其实没用上的目录。
+        runtime.officialCwd = workspace
       }
 
       writeConfig(paths.settings, next)
@@ -2279,10 +2359,20 @@ function createSuite(ctx, rawConfig) {
       return suite.snapshot()
     },
     snapshot() {
-      // 工作区只认运行期观测值（gate 从官方会话模块拿到的 cwd）。机器人还没建过会话时是空串，
-      // 页面就显示空——不读宿主 patch 兜底：那份配置归宿主和官方插件所有。
-      const workspace = runtime.botWorkspace
-      const managed = managedWorkspaces(workspace, config.guard.extras)
+      // 工作区：运行期观测值优先（机器人真在哪个目录跑），没观测到就退到官方插件
+      // 配置里的 cwd。只读内存里的两个事实，两条都不是「去翻宿主的 patch 文件」：
+      // 一个来自 SessionManager，一个来自 loader 的 entry.options。
+      // 页面上的输入框显示**配置值**（它就是写 im-qqbot.cwd 的那个框），
+      // 机器人实际在哪个目录跑另开一个字段给页面说明差异——两个混成一个的话，
+      // 「改了配置但机器人还在旧目录」这件事在页面上就消失了。
+      // 两条都是内存事实：一个来自 loader 的 entry.options，一个来自 SessionManager，
+      // 都不去翻宿主的 patch 文件。
+      const workspace = runtime.officialCwd
+      const observedWorkspace = runtime.botWorkspace
+      const managed = managedWorkspaces(
+        runtime.botWorkspace !== '' ? runtime.botWorkspace : runtime.officialCwd,
+        config.guard.extras,
+      )
       const fallback = defaultSelection(ctx)
       // 实际生效的路由：手动指定优先。页面靠 modelSource 决定显示「跟随默认」还是「手动指定」。
       const configured = parseModelRef(config.semantic.model)
@@ -2313,6 +2403,9 @@ function createSuite(ctx, rawConfig) {
         promptOverrides: { ...config.promptOverrides },
         guard: {
           workspace,
+          // 机器人当前实际在哪个目录跑（运行期观测值，未建立会话时为空串）。
+          // 页面拿它和输入框里的配置值对比，不一致就说明「改了还没 /new」。
+          observedWorkspace,
           // 工作区没配时，im-qqbot 自己回落到进程 cwd（见 dsh-qqbot 的
           // `dist/config.d.ts`：cwd 缺省回落到进程 cwd）。设置页拿它当输入框
           // 的占位示例，不在前端写死一条本机路径。反斜杠换成 / 只为显示一致。
@@ -2334,6 +2427,9 @@ function createSuite(ctx, rawConfig) {
         // 设置页冷场区块用：只放摘要，正文已截断。刻意不放 semanticRecent 里，
         // 那一份是「该不该回」的样本，冷场不经过语义判定。
         idleRecent: runtime.idleRecent.slice(),
+        // 设置页「立即回复」的目标候选（每群一条，带最后一条消息的摘要）。
+        // 直接从 gate 的群历史环取，不落盘、不改任何状态。
+        idleGroups: readIdleGroups(),
         // 设置页「语义调试」用：只要摘要，正文和提示词跟着重放的响应走。
         semanticRecent: runtime.recentJudges
           .map((item) => ({
@@ -2464,6 +2560,54 @@ function installRoutes(ctx, suite) {
         },
       }),
     }), 'qqbot-suite: state route')
+
+    // 设置页「冷场 → 立即回复」：把这个群最后一条消息按冷场那条链路现在就交给 agent。
+    // 判定和发送全在 gate（`fireIdleNow`），这里只做转发——页面不持有任何逻辑，
+    // 以后改判定口径也不会出现「按钮和自动触发各一套」。
+    connectionCtx.effect(() => connection.fetch.register({
+      path: IDLE_FIRE_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          body = {}
+        }
+        const hooks = suite.idleHooks()
+        if (hooks === null || typeof hooks.fireNow !== 'function') {
+          return json({
+            ok: false,
+            error: { code: 'idle-unavailable', message: 'gate 子插件没启用，没有可以触发的冷场链路。' },
+          }, 503)
+        }
+        const wanted = typeof body?.group === 'string' ? body.group.trim() : ''
+        // 不指定群就取「最近有消息」的那个：群里通常只有一个，少一步选择。
+        const groups = suite.idleGroups()
+        const group = wanted !== '' ? wanted : (typeof groups[0]?.group === 'string' ? groups[0].group : '')
+        if (group === '') {
+          return json({
+            ok: false,
+            error: { code: 'no-group', message: '还没有任何群的聊天记录，没有可以补的消息。' },
+          }, 400)
+        }
+        let result
+        try {
+          result = await hooks.fireNow(group)
+        } catch (error) {
+          result = { ok: false, message: `触发失败：${error instanceof Error ? error.message : String(error)}` }
+        }
+        // 「没发出去」是业务结果（agent 忙、还没会话、开关没开），不是接口故障：
+        // 一律 200 + fired/message，页面直接把 message 显示出来，不用猜 HTTP 码。
+        return json({
+          ok: true,
+          fired: result?.ok === true,
+          message: typeof result?.message === 'string' ? result.message : '',
+          state: suite.snapshot(),
+        })
+      },
+    }), 'qqbot-suite: idle-fire route')
 
     // 判断模型的下拉候选：读 Harness 已配置的 provider/model（`llm.listProviders` +
     // `listModels`）。读不到就返回空列表 + 失败原因，页面据此退回手动填写。
@@ -2706,6 +2850,9 @@ export function apply(ctx, config = {}) {
 export const __test = process.env.QQBOT_SUITE_DEV === '1'
   ? {
   createSuite,
+  // 设置页路由的接线：`installRoutes` 在模块顶层，用不到 `createSuite` 的闭包变量，
+  // 这类错误启动时不报、只在请求打进来时抛（HTTP 层兜成 400），所以要用测试打一次真请求。
+  installRoutes,
   describeSave,
   saveNote,
   judgeWithModel,

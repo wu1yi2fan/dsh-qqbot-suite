@@ -39,6 +39,8 @@ window.__ModuleLoader__.load({
     const BOT_NAME_PATH = '/api/qqbot-suite/bot-name'
     // 群健康刷新：手动触发，服务端自己一分钟限一次（429 + retryAfterMs）。
     const HEALTH_PATH = '/api/qqbot-suite/health'
+    // 冷场「立即回复」：把某个群最后一条消息按冷场链路现在就交给 agent。
+    const IDLE_FIRE_PATH = '/api/qqbot-suite/idle/fire'
 
     /** 下拉里「手动填写」的哨兵值：不会和真实的 `provider/model` 撞。 */
     const MODEL_MANUAL = '__manual__'
@@ -49,8 +51,8 @@ window.__ModuleLoader__.load({
      * 上下文能不能重拼看 `replayResult.requested.promptSource`。
      */
     const REPLAY_SOURCES = {
-      judge: '内存里最近那次判断（模型取当时那次的）',
-      log: '语义日志里的那次判断（模型取当时的）',
+      judge: '本次运行期间最近一次判断',
+      log: '语义日志中最近一次判断',
       history: '只剩聊天记录，上下文按聊天记录重建',
     }
 
@@ -99,6 +101,8 @@ window.__ModuleLoader__.load({
 .qs-desc { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; font-weight: 400; line-height: 18px; }
 .qs-ctrl { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .qs-note { margin: 0; color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
+/* 「立即回复」失败原因：和 qs-field-err 同色，但要能换行（原因经常是一整句）。 */
+.qs-note-err { margin: 0; color: var(--dsw-alias-state-error-primary, #b42318); font-size: 12px; line-height: 18px; }
 /* 保存条吸底：页签切来切去，保存按钮必须一直在手边。 */
 .qs-foot {
   position: sticky; bottom: 0; z-index: 2;
@@ -289,6 +293,8 @@ window.__ModuleLoader__.load({
 }
 .qs-miss-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .qs-miss-note { flex: none; font-size: 11px; color: var(--dsw-alias-label-caption, #9aa0a6); cursor: help; }
+/* 冷场触发的那一轮回复：普通回复是灰字「机器人」，这条多一个蓝色「冷场」标签。 */
+.qs-miss-cold { color: var(--dsw-alias-state-business-primary, #4d6bfe); }
 .qs-mini {
   flex: none; height: 26px; padding: 0 10px; border-radius: var(--dsw-radius-sm, 6px);
   border: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.15));
@@ -366,21 +372,21 @@ window.__ModuleLoader__.load({
         value: 'keywords',
         name: '关键词 / @ / 引用',
         short: '关键词',
-        desc: '只在这条消息 @ 了机器人、引用了机器人的话、或叫到名字/唤醒词时才回。最省 token。',
+        desc: '只在这条消息 @ 了机器人、引用了机器人的话、或叫到名字/唤醒词时才回。',
         icon: 'IconPinOutlineRegular',
       },
       {
         value: 'semantic',
         name: '语义判断',
         short: '语义',
-        desc: '上面都没命中时，让模型结合群聊上下文判断是不是在跟机器人说话。适合不引用、直接接话的群。',
+        desc: '没有提到机器人名字与唤醒词时，让模型结合群聊上下文判断是不是在跟机器人说话。',
         icon: 'IconThinkOutlineRegular',
       },
       {
         value: 'all',
         name: '全部放行',
         short: '全放行',
-        desc: '群里每条消息都交给 agent。只建议在测试或小群使用。',
+        desc: '官方插件设置。所有消息直接发送给机器人。',
         icon: 'IconSendOutlineRegular',
       },
     ]
@@ -405,9 +411,9 @@ window.__ModuleLoader__.load({
     ]
 
     const IMAGE_MODES = [
-      { value: 'ignore', label: '不读图（完全不收图片）' },
-      { value: 'placeholder', label: '只留占位符' },
-      { value: 'agent', label: '模型识别（agent 用 read_image 看图）' },
+      { value: 'ignore', label: '不接收图片' },
+      { value: 'placeholder', label: '接收图片，但只显示图片字样' },
+      { value: 'agent', label: '模型自行读图' },
     ]
     const IMAGE_MODE_LABELS = {
       ignore: '不读图',
@@ -417,9 +423,9 @@ window.__ModuleLoader__.load({
 
     // 回复的消息类型（后端 config.js: REPLY_FORMATS）。auto 是「按正文判断」。
     const REPLY_FORMAT_OPTIONS = [
-      { value: 'auto', label: '自动（有结构才用 markdown）' },
-      { value: 'text', label: '一律纯文本（旧客户端最稳）' },
-      { value: 'markdown', label: '一律 markdown' },
+      { value: 'auto', label: '自动（特殊消息使用markdown格式发送）' },
+      { value: 'text', label: '纯文本格式（兼容TIM以及经典版QQ）' },
+      { value: 'markdown', label: 'Markdown格式（支持多种样式）' },
     ]
 
     const EFFORTS = [
@@ -427,7 +433,7 @@ window.__ModuleLoader__.load({
       { value: 'low', label: '低' },
       { value: 'high', label: '高' },
       { value: 'max', label: '最高' },
-      { value: 'auto', label: '跟随模型默认' },
+      { value: 'auto', label: '使用模型默认值' },
     ]
 
     const toList = (text) => String(text ?? '')
@@ -490,18 +496,20 @@ window.__ModuleLoader__.load({
      */
     function idleRowLabel(item) {
       const kind = item?.kind === 'missed'
-        ? '补回被拦下的那条'
+        ? '回复被语义识别拦截的消息'
         : item?.kind === 'chat'
           ? '自己找话'
           : item?.kind === 'drop'
             ? '占位符被拦下'
             : '主动发言'
+      // 手动点「立即回复」的那几次要认出来，否则事后分不清「它自己开的口」和「我让它开的口」。
+      const by = item?.trigger === 'manual' ? '（手动）' : ''
       const outcome = item?.ok === true ? '已发出' : `没发出去（${item?.reason ?? '未知'}）`
       const who = typeof item?.name === 'string' && item.name !== ''
         ? item.name
         : (typeof item?.sender === 'string' ? item.sender : '')
       const text = typeof item?.text === 'string' && item.text !== '' ? `「${item.text}」` : ''
-      return `${kind} · ${outcome}${who === '' ? '' : ` · ${who}`}${text === '' ? '' : ` ${text}`}`
+      return `${kind}${by} · ${outcome}${who === '' ? '' : ` · ${who}`}${text === '' ? '' : ` ${text}`}`
     }
 
     // ── 内置原语 + 兜底 ───────────────────────────────────────────────
@@ -611,7 +619,7 @@ window.__ModuleLoader__.load({
 
     /** 带星号的项：只在建会话时读一次，改完要 /new 重开会话才生效。 */
     function Star() {
-      return h('span', { className: 'qs-star', title: '改完要发 /new 重开会话才生效（旧会话保持原样）' }, '*')
+      return h('span', { className: 'qs-star', title: '在群聊中@机器人发送 /new 指令重开会话后生效' }, '*')
     }
 
     /**
@@ -762,6 +770,10 @@ window.__ModuleLoader__.load({
       const [healthNote, setHealthNote] = react.useState(null)
       // 「最近的主动发言」手动刷新：只换那一列，不动表单。
       const [idleRefreshBusy, setIdleRefreshBusy] = react.useState(false)
+      // 「立即回复」：选哪个群、正在发、上一次的结果。
+      const [idleGroupPick, setIdleGroupPick] = react.useState('')
+      const [idleFireBusy, setIdleFireBusy] = react.useState(false)
+      const [idleFireNote, setIdleFireNote] = react.useState(null)
       const [wakeWords, setWakeWords] = react.useState('')
       const [slashIds, setSlashIds] = react.useState('')
       const [imageMode, setImageMode] = react.useState('placeholder')
@@ -780,9 +792,9 @@ window.__ModuleLoader__.load({
       const [histChars, setHistChars] = react.useState('2000')
       const [histPersist, setHistPersist] = react.useState(true)
       const [histMark, setHistMark] = react.useState(true)
-      // 多条消息合并：开着才显示窗口时长（毫秒）。默认关，跟后端 DEFAULT_CONFIG 一致。
+      // 多条消息合并：开着才显示间隔时长（秒）。默认关，跟后端 DEFAULT_CONFIG 一致。
       const [mergeOn, setMergeOn] = react.useState(false)
-      const [mergeMs, setMergeMs] = react.useState('800')
+      const [mergeSeconds, setMergeSeconds] = react.useState('10')
       // 冷场主动发言：群里安静超过 idleMinutes 分钟、且最后一条不是它说的，才触发。
       // 分钟数上限锁死 30（后端 LIMITS.idleMinutes），超过就要 resume 被回收的会话。
       const [idleOn, setIdleOn] = react.useState(false)
@@ -861,7 +873,8 @@ window.__ModuleLoader__.load({
         setHistPersist(next.history?.persist !== false)
         setHistMark(next.history?.markAnswered !== false)
         setMergeOn(next.merge?.enabled === true)
-        setMergeMs(String(next.merge?.windowMs ?? 800))
+        // 配置里存毫秒，页面上按「秒」显示：四舍五入，最少 1 秒（填 0 消息会永远不出队）。
+        setMergeSeconds(String(Math.max(1, Math.round((next.merge?.windowMs ?? 10000) / 1000))))
         setIdleOn(next.idle?.enabled === true)
         setIdleMinutes(String(next.idle?.minutes ?? 10))
         setIdleCooldown(String(next.idle?.cooldownMinutes ?? 60))
@@ -870,6 +883,13 @@ window.__ModuleLoader__.load({
         setIdleHourEnd(String(next.idle?.hoursEnd ?? 24))
         setIdleMissed(next.idle?.recallMissed !== false)
         setIdleCatchUp(next.idle?.catchUpOnStart !== false)
+        // 「立即回复」默认选最近活跃的那个群；已经选过且还在列表里就保持不动
+        // （保存一次设置就把用户的选择重置掉很烦）。
+        {
+          const groups = Array.isArray(next.idleGroups) ? next.idleGroups : []
+          const first = typeof groups[0]?.group === 'string' ? groups[0].group : ''
+          setIdleGroupPick((prev) => (groups.some((item) => item?.group === prev) ? prev : first))
+        }
         setReplyFormat(next.reply?.format ?? 'auto')
         setTimeoutMs(String(next.semantic?.timeoutMs ?? 8000))
         setModelPick(typeof next.semantic?.model === 'string' ? next.semantic.model : '')
@@ -1004,6 +1024,44 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 「立即回复」：不等阈值/冷却，现在就让它在选中的群里接一句。
+      // 只合并冷场那两块（列表 + 群候选），不碰表单——和 refreshIdle 同一个理由。
+      const fireIdleNow = async () => {
+        if (idleFireBusy) return
+        setIdleFireBusy(true)
+        setIdleFireNote(null)
+        try {
+          const response = await fetch(IDLE_FIRE_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ group: idleGroupPick }),
+          })
+          const data = await response.json().catch(() => null)
+          if (data?.ok !== true) {
+            setIdleFireNote({
+              kind: 'error',
+              text: data?.error?.message ?? `触发失败：HTTP ${response.status}`,
+            })
+            return
+          }
+          if (data.state !== null && data.state !== undefined) {
+            const patch = {
+              idleRecent: Array.isArray(data.state.idleRecent) ? data.state.idleRecent : [],
+              idleGroups: Array.isArray(data.state.idleGroups) ? data.state.idleGroups : [],
+            }
+            setState((prev) => (prev === null ? prev : { ...prev, ...patch }))
+          }
+          setIdleFireNote({ kind: data.fired === true ? 'ok' : 'error', text: data.message ?? '' })
+        } catch (error) {
+          setIdleFireNote({
+            kind: 'error',
+            text: `触发失败：${error instanceof Error ? error.message : String(error)}`,
+          })
+        } finally {
+          setIdleFireBusy(false)
+        }
+      }
       // 判断模型的下拉候选：直接读 Harness 已配置的 provider/model。
       // 读不到（账号没登录、适配器不提供目录、超时）就让页面退回手动填写，
       // 不阻塞设置页其余部分——列表为空时照样能保存手填的值。
@@ -1095,7 +1153,7 @@ window.__ModuleLoader__.load({
         const fields = [
           ['qs-recall-gap', '分批间隔（分钟）', recallGap, 1, 60, 'contents'],
           ['qs-recall-max', '单轮最多给几张', recallMax, 1, 20, 'contents'],
-          ['qs-merge-ms', '合并窗口', mergeMs, 200, 600000, 'rhythm'],
+          ['qs-merge-seconds', '合并消息间隔时间', mergeSeconds, 1, 600, 'rhythm'],
           ['qs-max-history', '参考最近消息条数', maxHistory, 0, 30, 'semantic'],
           ['qs-stale-minutes', '新话题间隔（分钟）', staleMinutes, 1, 1440, 'semantic'],
           ['qs-timeout', '单次判断超时', timeoutMs, 1000, 1800000, 'semantic'],
@@ -1182,8 +1240,8 @@ window.__ModuleLoader__.load({
               },
               merge: {
                 enabled: mergeOn,
-                // 留空退回 800：窗口清空就变成 0 会让消息永远不出队。
-                windowMs: numberOf(mergeMs, 800),
+                // 页面按秒填，存的是毫秒：留空退回 10 秒（0 毫秒会让消息永远不出队）。
+                windowMs: Math.round(numberOf(mergeSeconds, 10) * 1000),
               },
               idle: {
                 enabled: idleOn,
@@ -1258,7 +1316,7 @@ window.__ModuleLoader__.load({
             // 不静默：否则人会以为自己在看这一条的思考。
             setReplayError(
               rowId !== '' && out?.requested?.id !== rowId
-                ? '注意：后端还是旧版本，这次重放的是「最近一次判断」而不是你点的那条。重载插件后再试。'
+                ? '注意：DSH目前运行的还是旧版本插件，这次重放的是「最近一次判断」而不是你点的那条。重启DSH后再试。'
                 : ''
             )
           } else {
@@ -1266,7 +1324,7 @@ window.__ModuleLoader__.load({
             const reason = data?.error?.message ?? `重放失败（HTTP ${response.status}）`
             setReplayError(
               rowId !== '' && /还没有可重放/.test(reason)
-                ? '后端还是旧版本（不认「重放这一条」）：先重载插件，再回来点一次。'
+                ? 'DSH目前运行的还是旧版插件，无法重放。请重启DSH后再试。'
                 : reason
             )
           }
@@ -1351,13 +1409,16 @@ window.__ModuleLoader__.load({
             ? '@ 及上下文'
             : (value === '' ? '未知' : value))
       const healthWarn = (code) => (code === 'recv_not_all'
-        ? '平台只推 @ 相关消息：语义模式在这个群对非 @ 消息不生效'
+        ? '机器人只接收被@时的消息，语义识别功能无法生效'
         : code === 'proactive_off'
-          ? '平台未允许主动消息：冷场 / 补回发不出去'
+          ? '未开启“允许主动发送消息“权限，冷场回复功能无法生效'
           : code)
       const recentJudges = Array.isArray(state.semanticRecent) ? state.semanticRecent : []
       // 冷场触发单独一列：它不经过语义判定，不能和上面那份 YES/NO 列表混在一起。
       const idleRecent = Array.isArray(state.idleRecent) ? state.idleRecent : []
+      // 冷场「立即回复」的群候选（gate 从群历史环里取，按最后一条消息时间倒序）。
+      const idleGroups = Array.isArray(state.idleGroups) ? state.idleGroups : []
+      const idlePicked = idleGroups.find((item) => item?.group === idleGroupPick) ?? idleGroups[0] ?? null
       const lastJudge = recentJudges[0]
       // 只有「没放行」的判断才可能是漏判：yes 的那次已经回复过了。
       // 列表来自聊天记录文件（不是内存），重启、翻得更早都还在。
@@ -1444,11 +1505,11 @@ window.__ModuleLoader__.load({
             h('div', { className: 'qs-guide-row' },
               h('span', { className: 'qs-guide-key' }, '群聊 / 私聊提示词'),
               h('span', { className: 'qs-guide-val' },
-                '去官方插件设置：设置 → QQ 机器人绑定 → 个性化提示词，改「群聊额外 system prompt」和「私聊额外 system prompt」。下面这些条目管的是套件自己的判断与上下文，管不到那两栏。')),
+                '「群聊额外 system prompt」和「私聊额外 system prompt」需前往官方插件设置：设置 → QQ 机器人绑定 → 个性化提示词。以下这些条目是套件自己的判断与上下文提示词。')),
             h('div', { className: 'qs-guide-row' },
               h('span', { className: 'qs-guide-key' }, '助手性格（人设）'),
               h('span', { className: 'qs-guide-val' },
-                '用 dsh 自带的「创造模式」创建 Agent 预设来写，这里改不了它说话的样子。'))),
+                'Agent人设需要使用 dsh 的「创造模式」创建 Agent 预设，并在官方插件设置页面中填入。本插件无法修改人设。'))),
           ...covered.map((item) => h('div', { className: 'qs-prompt-item', key: item.id },
             h('span', { className: 'qs-prompt-label' }, item.label),
             h('span', { className: 'qs-prompt-text' }, promptOverrides[item.id]),
@@ -1475,12 +1536,12 @@ window.__ModuleLoader__.load({
               className: 'qs-textarea',
               value: promptDraft,
               spellCheck: false,
-              placeholder: '选中上面的提示词后，这里会显示当前生效的文案',
+              placeholder: '选中上面的提示词后，这里会显示当前生效的提示词。',
               onChange: (event) => setPromptDraft(event.target.value),
             }),
             ...(promptPicked?.caution === true
               ? [h('p', { className: 'qs-desc qs-caution', style: { display: 'block', margin: '8px 0 0' } },
-                '谨慎改：这句在挡具体事故（防注入、占位符发进群、图片判定的档位），改错会直接表现为「该拦的没拦」。')]
+                '谨慎修改：该提示词用于防范具体事故（防注入、占位符发进群、图片判定的档位），修改提示词会影响防范效果。')]
               : []),
             h('div', { className: 'qs-prompt-actions' },
               h(ActionButton, {
@@ -1578,8 +1639,8 @@ window.__ModuleLoader__.load({
               className: 'qs-desc',
               style: { display: 'block', marginTop: '4px' },
             }, selfActive
-              ? '点上面的「自动获取」可从 QQ 拉当前名字（不碰头像），拿到的名字不会自动保存。'
-              : '想自动获取名字：到「插件」页面启用 qqbot-suite-self（qqbot_bot_profile 工具），回到这里就会出现「自动获取」按钮。'
+              ? '「自动获取」将从 QQ 官网获取机器人当前名字，获取后需要点击保存按钮才能保存。'
+              : '在「插件」页面启用 qqbot-suite-self（qqbot_bot_profile 工具），这里会出现「自动获取」按钮。'
             ),
             botNameNote === null ? null : h('span', {
               className: botNameNote.kind === 'error' ? 'qs-field-err' : 'qs-desc',
@@ -1591,7 +1652,7 @@ window.__ModuleLoader__.load({
         h(Row, {
           stacked: true,
           title: '自定义唤醒词',
-          desc: '每行一个，适合只在人设里出现的其他称呼；机器人自己的名字填在上面，不用重复。',
+          desc: '每行一个，除了机器人名字以外其他唤醒词都可以填入',
           children: h('textarea', {
             id: 'qs-wake-words',
             className: 'qs-textarea',
@@ -1631,19 +1692,8 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '连发合并' }),
         h(Row, {
           title: '合并多条消息',
-          hint: [
-            '把同一个人在短时间内连着发的几句，合成一条再交给 agent，只判断、只回复一次。',
-            '',
-            '开启后：',
-            '· 同一个人在一个窗口内接着发，会并进同一条；',
-            '· 换人说话则排在后面等，聊天顺序不变；',
-            '· @、唤醒词、引用、斜杠命令不等窗口——先把攒着的几句一起放出去，再立刻处理这条；',
-            '· 同一个人最多合并 5 条，攒满就提前放行。',
-            '',
-            '代价：群里「没点名」的消息会多等一个窗口，首字慢一点。所以默认关闭。',
-            '关掉后行为和以前完全一致，没有任何延迟。',
-          ].join('\n'),
-          desc: '同一个人连着打几句时，合成一条再交给 agent，避免一段话被回两次。默认关闭。',
+          hint: '将短时间内同一人发送到多条消息合并成一条交给Agent。\n开启后同一人发送到多条消息，间隔都在窗口时间内则会自动合并成一条。中途有人插嘴也不影响合并。如果@它，或者使用唤醒词、引用回复Agent，则会将已经合并的消息全部发送给Agent。最多合并五条消息。\n该功能会影响Agent回复速度。哪怕只发了一句话，Agent也会先等待窗口时间结束才开始回复。',
+          desc: '将短时间内同一人发送到多条消息合并成一条交给Agent',
           control: h(Toggle, {
             checked: mergeOn,
             onChange: setMergeOn,
@@ -1653,27 +1703,27 @@ window.__ModuleLoader__.load({
         }),
 
         mergeOn ? h(Row, {
-          title: '合并窗口时间',
+          title: '合并消息窗口时间',
           hint: [
-            '窗口时长：同一个人在这段时间内再发一条，就算同一段话，并进同一条。',
+            '同一人间隔X秒之内发送的消息将自动合并为一条。',
             '',
-            '· 200–500 毫秒：几乎感觉不到延迟，但「想一下再补一句」可能合不上；',
-            '· 800 毫秒（默认）：覆盖大多数「打完一句又补一句」的间隔；',
-            '· 5–30 秒：边想边补、分几段发的都能合上；代价是每条没点名的消息都要等这么久；',
-            '· 最长 600000 毫秒（10 分钟）：只适合「一句话拆成十条慢慢发」的场景，群里会长时间没反应。',
+            '· 1–2 秒：几乎感觉不到延迟，但「想一下再补一句」可能合不上；',
+            '· 10 秒（默认）：打完一句想一下再补一句、分两三段发的都能合上；',
+            '· 30 秒以上：只适合「一句话拆成十条慢慢发」的场景，群里会长时间没反应；',
+            '· 最长 600 秒（10 分钟）。',
             '',
             '只对「没点名」的消息生效（@、引用、叫名字、斜杠命令照旧立刻处理）。',
             '排队时每批依次计时，最坏情况是等前面几批的窗口之和。',
           ].join('\n'),
-          desc: '同一个人在这个间隔内再发一条，就并进同一条；换人说话则排队等。',
+          desc: '同一人窗口时间内发送的消息会自动合并。其他人的消息排队等待处理。',
           control: h(NumberField, {
-            id: 'qs-merge-ms',
-            value: mergeMs,
-            min: 200,
-            max: 600000,
-            step: 100,
-            onChange: setMergeMs,
-            unit: '毫秒',
+            id: 'qs-merge-seconds',
+            value: mergeSeconds,
+            min: 1,
+            max: 600,
+            step: 1,
+            onChange: setMergeSeconds,
+            unit: '秒',
           }),
         }) : null,
 
@@ -1720,32 +1770,15 @@ window.__ModuleLoader__.load({
         },
           h(Row, {
             title: '冷场主动发言',
-            hint: [
-              '触发条件只有一个：群里最后一条不是它自己说的，而且已经安静超过下面的分钟数。',
-              '它刚说完话的时候不算冷场——那正是等别人接的时候。',
-              '',
-              '命中之后分两种：',
-              '· 最后那条正好是被语义判成「不回」的 → 按原样补回，相当于「当时没回，过一会儿补上」；',
-              '· 否则 → 告诉它群里安静了多久，说什么、说不说都让它自己决定。',
-              '',
-              '它可以选择什么都不说（空的输出不会被发出去），所以这个功能不会硬凑话。',
-              '开关默认关闭；开着也只在活跃时段、当天次数没超时才动作。',
-            ].join('\n'),
-            desc: '群聊安静一段时间、最后一句不是它说的，就让 agent 自己决定要不要接一句。默认关闭。',
+            hint: '触发条件：群里最后一条不是Agent发言，且已经安静超过一定时间。\n如果最后一条消息之前被语义识别判定为不回，插件会绕过语义识别，让Agent尝试回复这条消息；否则插件告诉它群里安静了多久，说什么、说不说都让它自己决定。\n注意：开启后Agent仍然可能选择不回复。',
+            desc: '群聊安静一段时间、最后一句不是它说的，就让 Agent 自己决定要不要接一句。默认关闭。',
             control: h(Toggle, { checked: idleOn, onChange: setIdleOn, label: '冷场主动发言' }),
           }),
 
           idleOn ? h(Row, {
             title: '冷场间隔',
-            hint: [
-              '群里安静多久之后可以主动开口。上限锁在 30 分钟：',
-              '官方 dsh-qqbot 的会话闲置 30 分钟就会回收，超过这个点再说话要先把会话 resume 回来——',
-              '能做，但不值得为「冷场」付这个代价。',
-              '',
-              '量级参考（按群里的实际消息密度）：10 分钟大约每天 3–5 次，30 分钟大约 1–2 次。',
-              '觉得吵就调大间隔，或者把「每天最多」调小。',
-            ].join('\n'),
-            desc: '安静超过这个分钟数就算冷场。1–30 分钟，上限锁死。',
+            hint: '群里安静多久之后可以开口。最长支持 30 分钟。',
+            desc: '安静多久判定为冷场。范围 1–30 分钟。',
             control: h(NumberField, {
               id: 'qs-idle-minutes',
               value: idleMinutes,
@@ -1758,16 +1791,9 @@ window.__ModuleLoader__.load({
           }) : null,
 
           idleOn ? h(Row, {
-            title: '两次发言最小间隔',
-            hint: [
-              '它主动说完一次之后，这么久之内不会再说第二次——哪怕群里又冷场了。',
-              '这条挡的是「说一句→没人接→马上再说」的连环，和上面的冷场间隔是两回事：',
-              '冷场间隔决定「安静多久算冷场」，这条决定「说完之后闭嘴多久」。',
-              '',
-              '默认 60 分钟。调小 = 更活跃，调大到 240 = 一天最多几次。',
-              '注意它和「每天最多」是叠着生效的：真正频率取两者里更严的那个。',
-            ].join('\n'),
-            desc: '主动说完一次后至少隔多久才允许下一次。1–240 分钟，默认 60。',
+            title: '冷却时间',
+            hint: '触发冷场回复后，冷却一段时间，避免防冷场频繁触发。\n该功能与发言次数共同决定发言上限。无论先触发哪个限制，Agent当日都不会再次触发防冷场功能。',
+            desc: '触发防冷场功能后，冷却多久才能触发下一次。范围 1–240 分钟，默认 60。',
             control: h(NumberField, {
               id: 'qs-idle-cooldown',
               value: idleCooldown,
@@ -1780,7 +1806,7 @@ window.__ModuleLoader__.load({
           }) : null,
 
           idleOn ? h(Row, {
-            title: '每天最多主动说几次',
+            title: '发言次数',
             desc: '每群单独算。到点当天不再开口。另外主动说过之后如果半小时没人接，也当天收手——'
               + '没人理还继续说，那就成自言自语了。',
             control: h(NumberField, {
@@ -1850,17 +1876,17 @@ window.__ModuleLoader__.load({
             stacked: true,
             title: '最近的主动发言',
             hint: [
-              '这里只记「防冷场」触发的动作，不含普通回复。',
+              '这里只记「防冷场」触发的动作，不含普通回复；带「（手动）」的是点了下面「立即回复」的那几次。',
               '它不经过语义判定——要补回的那条本来就是语义判成「不用回」的，再过一遍永远是否决。',
               '',
               '「没发出去」一般是这几种：agent 觉得不用说话（空输出）、模型输出了「（沉默）」这类占位符被拦下、',
-              '或者这一轮 agent 忙不过来。只保留最近 20 条；记录落盘在 logs/ 下，重启 / 重载都在。',
+              '或者这一轮 agent 忙不过来。只保留最近 20 条；记录落盘在 logs/ 下（每行带时间戳），重启 / 重载都在。',
             ].join('\n'),
             desc: '冷场触发不经过语义判断，所以单独记在这里，不计入「该不该回」的统计。',
             children: [
               h('div', {
                 key: 'bar',
-                style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' },
+                style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px', flexWrap: 'wrap' },
               },
                 h('button', {
                   type: 'button',
@@ -1868,13 +1894,52 @@ window.__ModuleLoader__.load({
                   disabled: idleRefreshBusy,
                   onClick: refreshIdle,
                 }, idleRefreshBusy ? '刷新中…' : '刷新'),
+                // 立即回复不是「强制它说话」：触发条件和自动冷场完全一样，
+                // 只是把「等够 N 分钟」换成「现在」。说不说、说什么仍归 agent 自己定。
+                h('button', {
+                  type: 'button',
+                  className: 'qs-mini',
+                  disabled: idleFireBusy || idlePicked === null,
+                  onClick: fireIdleNow,
+                  title: '不等阈值和冷却，现在就把这个群最后一条消息按冷场链路交给 agent',
+                }, idleFireBusy ? '触发中…' : '立即回复'),
+                idleGroups.length > 1 ? h(Select, {
+                  id: 'qs-idle-group',
+                  value: idleGroupPick,
+                  options: idleGroups.map((item, index) => ({
+                    value: item.group,
+                    label: `${item.name === '' ? '群' : item.name} · `
+                      + (typeof item.time === 'string' && item.time !== '' ? item.time : `#${index + 1}`),
+                  })),
+                  onChange: setIdleGroupPick,
+                  ariaLabel: '冷场目标群',
+                }) : null,
               ),
+              idlePicked !== null ? h('p', { className: 'qs-note', key: 'target' },
+                `将用「${idlePicked.name === '' ? '某人' : idlePicked.name}」`
+                + (typeof idlePicked.time === 'string' && idlePicked.time !== '' ? ` ${idlePicked.time}` : '')
+                + ` 说的「${idlePicked.text === '' ? '（没有正文）' : idlePicked.text}」去触发：`
+                + (idlePicked.answered === true ? '它已经回过这条，会按「自己找话」走。' : '这条还没被回过，按「补回」走。')
+                + (idlePicked.muted === true ? '今天这个群的自动冷场已经收手了，手动触发不受影响。' : '')
+              ) : h('p', { className: 'qs-note', key: 'target' },
+                // 群历史环是纯内存（重启即空），所以按钮会在启动后一段时间里灰着。
+                // 不写清原因，用户只会看到「按钮点不了」。
+                '目前没有可选目标：冷场历史存在内存里，dsh 启动后要收到群里第一条消息，'
+                + '这个群才会出现在这里（启动前聊过的不会自动补回来）。',
+              ),
+              idleFireNote !== null ? h('p', {
+                className: idleFireNote.kind === 'ok' ? 'qs-note' : 'qs-note-err',
+                key: 'fire-note',
+              }, idleFireNote.text) : null,
               h('div', { className: 'qs-status', key: 'list' },
               ...(idleRecent.length === 0
                 ? [h('span', { className: 'qs-status-val', key: 'none' }, '还没有主动说过话。')]
                 : idleRecent.slice(0, 8).flatMap((item, index) => [
                   h('span', { className: 'qs-status-key', key: `k${index}` },
-                    Number.isFinite(item?.at) ? new Date(item.at).toLocaleTimeString() : `#${index + 1}`
+                    // 记录自带 YYYY-MM-DD HH:mm:ss（后端补算旧行），跨天也分得清先后。
+                    typeof item?.time === 'string' && item.time !== ''
+                      ? item.time
+                      : (Number.isFinite(item?.at) ? new Date(item.at).toLocaleString() : `#${index + 1}`)
                   ),
                   h('span', { className: 'qs-status-val', key: `v${index}` }, idleRowLabel(item)),
                 ]))
@@ -2332,7 +2397,8 @@ window.__ModuleLoader__.load({
                   + '每行能重放（看它当时怎么想的），标注按钮只给一侧：没回过的行给「该回」（该回却没回），'
                   + '已经回过的行（标「已回」）给「不回」（回了其实不该回）——'
                   + '两类一起喂给之后改提示词，才既不会越调越吵、也不会越调越装死。'
-                  + '机器人自己的回复也在列表里（灰底），只作上下文；图片行后面带文件名，方便认出是哪张图。'
+                  + '机器人自己的回复也在列表里（灰底），只作上下文；冷场触发的那一轮回复会多一个「冷场」标签。'
+                  + '图片行后面带文件名，方便认出是哪张图。'
                 )
               ),
               h(Tag, { tone: 'neutral' },
@@ -2375,10 +2441,21 @@ window.__ModuleLoader__.load({
                           title: `${item.image.count > 1 ? `共 ${item.image.count} 张，第一张：` : ''}${item.image.path}`,
                         }, item.image.file),
                     item.bot === true
-                      ? h('span', {
-                          className: 'qs-miss-note',
-                          title: '机器人自己的发言：在列表里只作上下文，不能标注。',
-                        }, '机器人')
+                      ? [
+                          h('span', {
+                            key: 'bot',
+                            className: 'qs-miss-note',
+                            title: '机器人自己的发言：在列表里只作上下文，不能标注。',
+                          }, '机器人'),
+                          item.cold === true
+                            ? h('span', {
+                                key: 'cold',
+                                className: 'qs-miss-note qs-miss-cold',
+                                title: '这条是冷场触发的回复（自动补回 / 自己找话，或设置页「立即回复」）。'
+                                  + '在列表里只作上下文，不能标注。',
+                              }, '冷场')
+                            : null,
+                        ]
                       : item.answered === true
                         ? h('span', {
                             className: 'qs-miss-note',
@@ -2501,7 +2578,11 @@ window.__ModuleLoader__.load({
           stacked: true,
           title: '机器人工作区',
           star: true,
-          desc: '写 im-qqbot.cwd。这里显示的是机器人当前实际使用的目录，连上后自动填入（未连上时为空，留空保存不会改动）。已有会话不会搬过去——发 /new 重开一个，新会话才建在新目录。',
+          desc: '写 im-qqbot.cwd。'
+            + (typeof guard.observedWorkspace === 'string' && guard.observedWorkspace !== ''
+              ? `机器人当前实际在「${guard.observedWorkspace}」跑；这个框里是配置值，改完要发 /new 开个新会话才会搬过去。`
+              : '这里显示的是官方插件配置里的目录——机器人这个进程还没建立过会话，所以还没有「实际在跑」的目录可对比。')
+            + '已有会话不会搬过去——发 /new 重开一个，新会话才建在新目录。',
           children: h('input', {
             id: 'qs-workspace',
             className: 'qs-input',

@@ -191,11 +191,17 @@ export function apply(ctx) {
 
   const snapshot = () => {
     const config = suite.current()
-    // 工作区只用 gate 从官方会话模块拿到的那份（`sessionManager.config.cwd`）。
-    // 机器人还没建过会话时这里是空串——**不读宿主 patch 兜底**：那份配置归宿主和官方插件，
-    // 插件不该为了「早点知道路径」去翻别人的文件。没有它时受影响只有两条：
-    // 设置页显示为空、`guard.deny` 等第一次会话建立后才挂上（见 AGENTS.md §6.7）。
-    const workspace = typeof suite.botWorkspace === 'function' ? suite.botWorkspace() : ''
+    // 工作区取「实际生效」的那个：运行期观测值（gate 从官方会话模块
+    // `sessionManager.config.cwd` 拿到的）优先，没观测到就用 loader 里官方插件
+    // 的生效配置（`im-qqbot.cwd`）。两条都是内存值——**不读宿主 patch 文件**：
+    // 那份配置归宿主和官方插件，插件不该为了「早点知道路径」去翻别人的文件。
+    //
+    // 为什么必须退到配置值：观测值要等机器人建立第一个会话才有，而冷启动后群里
+    // 可能一整天没人让它回话。只认观测值的后果是 deny 整天挂不上、设置页一直空
+    // （2026-11-14 实测：每个进程都是 sessionCaptured:false）。
+    const workspace = typeof suite.effectiveWorkspace === 'function'
+      ? suite.effectiveWorkspace()
+      : (typeof suite.botWorkspace === 'function' ? suite.botWorkspace() : '')
     const extras = Array.isArray(config.guard?.extras) ? config.guard.extras : []
     const deny = Array.isArray(config.guard?.deny) ? config.guard.deny : []
     const imageMode = typeof config.image?.mode === 'string' ? config.image.mode : 'placeholder'
@@ -217,10 +223,10 @@ export function apply(ctx) {
   // 那个文件没有任何代码读取（纯排查用），已取消——受管目录不该被本插件写。
   const boot = snapshot()
   if (boot.managed.length === 0) {
-    // 没有额外受管目录时，工作区只能等机器人报告；deny 非空就是「还没生效」而不是「已关闭」。
+    // 两个来源都空（loader 里也没读到官方插件的 cwd）才是「不知道工作区在哪」。
     const pending = boot.deny.length > 0 && boot.workspace === ''
     log('info', pending
-      ? '[qqbot-suite] guard pending: 还没从机器人拿到工作区，deny 要等第一次会话建立后才挂上'
+      ? '[qqbot-suite] guard pending: 还没拿到工作区（loader 里也没读到 im-qqbot.cwd），deny 要等第一次会话建立后才挂上'
       : '[qqbot-suite] guard idle: 没有机器人工作区，也没有额外受管目录')
   } else if (boot.deny.length === 0) log('info', '[qqbot-suite] guard idle: empty deny list')
   else log('info', `[qqbot-suite] guard armed on ${boot.managed.join(', ')}: ${boot.deny.join(', ')}`)

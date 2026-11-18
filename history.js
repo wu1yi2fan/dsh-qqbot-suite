@@ -151,13 +151,28 @@ export function entryFromMessage(message) {
   }
 }
 
-/** 机器人自己发出去的一条（从 send / sendText 补丁里记）。 */
-export function botEntry(text, name, at = Date.now()) {
+/**
+ * 机器人自己发出去的一条（从 send / sendText 补丁里记）。
+ *
+ * `cold`（2026-11-18 加）：这一条是不是**冷场触发**的那一轮发出来的。
+ * 判据由调用方给（`gate.js: rememberBotText()` 用冷场判词窗口 `isLabelWindow`），
+ * 这里只负责记下来——落盘后设置页「聊天记录」能把这类回复标成「冷场」。
+ */
+export function botEntry(text, name, at = Date.now(), cold = false) {
   const body = typeof text === 'string' ? text : ''
   if (body.trim() === '') return null
   // senderId 固定 'bot'：官方那段 `[Chat history begins]` 会渲染成 `[名字 (bot)]`，
   // 留空会变成 `[名字 ()]`。
-  return { id: '', at, senderId: 'bot', name: typeof name === 'string' ? name : '', text: body, bot: true, answered: true }
+  return {
+    id: '',
+    at,
+    senderId: 'bot',
+    name: typeof name === 'string' ? name : '',
+    text: body,
+    bot: true,
+    answered: true,
+    cold: cold === true,
+  }
 }
 
 /** 回读落盘文件时最多读多少字节：文件上限 2MB，只读尾部就够给设置页翻。 */
@@ -234,6 +249,8 @@ export function readHistoryTail(file, options = {}) {
       text,
       bot: row.b === true,
       answered: row.a === true,
+      // 老文件没有 `c`：默认不是冷场回复。
+      cold: row.c === true,
     })
   }
 
@@ -386,6 +403,8 @@ export class HistoryRing {
         t: flat(entry.text, 300),
         b: entry.bot === true,
         a: entry.answered === true,
+        // 只有冷场回复才写：普通消息行不多一个恒 false 的字段，老读取方也不受影响。
+        ...(entry.cold === true ? { c: true } : {}),
       })}\n`, 'utf8')
     } catch {
       // 落盘失败不影响内存里的历史
@@ -430,6 +449,7 @@ export class HistoryRing {
         text: typeof row.t === 'string' ? row.t : '',
         bot: row.b === true,
         answered: row.a === true,
+        cold: row.c === true,
       })
       restored += 1
     }

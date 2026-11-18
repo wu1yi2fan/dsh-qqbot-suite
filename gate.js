@@ -36,11 +36,14 @@ import {
   chatBody,
   clearColdStart,
   coldStartAssembly,
+  dayKey,
   decideIdle,
   historyBlockFor,
   isColdStart,
   isIdleSilence,
+  isLabelWindow,
   isNonReply,
+  logStampOf,
   markColdStart,
   missedBody,
 } from './idle.js'
@@ -637,8 +640,17 @@ function injectGroupHistory(target, ctx) {
 /** 机器人自己的发言也算上下文（否则「它刚说过什么」是空白）。 */
 function rememberBotText(target, scope, targetId, text) {
   if (scope !== 'group' || typeof targetId !== 'string' || targetId === '') return
+  // 这一条是不是冷场触发（自动补回 / 自己找话 / 设置页「立即回复」）的那一轮：
+  // `fireIdle()` 在 followup 前用 `noteColdTurn()` 开窗，有人说话或 10 分钟过期就关。
+  // 出站层拿不到 agent，所以这里复用判词窗口，不另造一套状态。
+  let cold = false
+  try {
+    cold = isLabelWindow(target.idleTracker?.stateOf?.(targetId)) === true
+  } catch {
+    cold = false
+  }
   // 名字来自设置页手填的 botName（不自动读取，见 README「注意事项」）；没填就只标 (bot)。
-  const entry = botEntry(text, target.botName)
+  const entry = botEntry(text, target.botName, Date.now(), cold)
   if (entry === null) return
   target.historyRing.push(targetId, entry)
 }
@@ -1316,15 +1328,18 @@ function dropQuiet(target, scope, targetId, text, reason = 'quiet-drop') {
 /**
  * 冷场补回后 agent 把「我决定不回」写成了正文（最典型就是两个字「不接」）。
  *
- * 只在**它刚主动开过口、还没人接**的那一轮里认这类词（`IdleTracker.awaiting`）：
+ * 只在**它刚被冷场叫出来说话、还没人接**的那一轮里认这类词（`idle.js: isLabelWindow`）：
  * 平时群里真有人说「这活你接不接」，它答「不接」是正常回话，不能拦。
- * `noteInbound()` 会在有人说话时把 awaiting 清掉，所以这个窗口天然是窄的。
+ * `noteInbound()` 会在有人说话时把窗口清掉，所以这个窗口天然是窄的。
+ *
+ * 判据**不能**用 `awaiting`（2026-11-15 修）：那个字段还兼着「说完没人接就当天收手」
+ * 的静音护栏，手动触发为了避免静音不置它，于是手动那一轮「不接」全漏了。
  */
 function isIdleLabel(target, scope, targetId, text) {
   if (scope !== 'group' || typeof targetId !== 'string') return false
   try {
     const state = target.idleTracker?.stateOf?.(targetId)
-    if (state === null || state === undefined || state.awaiting !== true) return false
+    if (!isLabelWindow(state)) return false
     return isIdleSilence(text)
   } catch {
     return false
@@ -1591,13 +1606,18 @@ function loaderProfileDir(ctx) {
 }
 
 /**
- * 官方 QQ 插件在 loader 里的事实：有没有配、有没有被禁、`requireMention` 开没开。
+ * 官方 QQ 插件在 loader 里的事实：有没有配、有没有被禁、`requireMention` 开没开、
+ * 机器人工作区配在哪（`cwd`）。
  *
  * `requireMention` 只进调试日志：它开着时未 @ 的群消息在官方 mentionGate 就被
  * 拦下、根本到不了本闸门，是「semantic 模式怎么全都不回」的第一嫌疑。凭据类
  * 字段（appId/appSecret）不读也不记——本函数碰都不碰它们。
  *
- * @returns `{ found, disabled, requireMention }`；loader 缺席或结构不认识时
+ * `cwd` 是**配置值**（官方合并后的生效配置，不是本插件的运行期观测值）：机器人还没
+ * 建过会话时 `SessionManager` 不存在，这是唯一能拿到的「工作区在哪」。设置页拿它
+ * 回显、guard 拿它算受管目录，都不再需要等第一条消息。
+ *
+ * @returns `{ found, disabled, requireMention, cwd }`；loader 缺席或结构不认识时
  *   返回 undefined（调用方按「不知道」处理，退回旧扫描，不改变行为）。
  */
 function officialQqbotFacts(ctx) {
@@ -1614,9 +1634,10 @@ function officialQqbotFacts(ctx) {
         found: true,
         disabled: entry.disabled === true,
         requireMention: typeof config.requireMention === 'boolean' ? config.requireMention : undefined,
+        cwd: typeof config.cwd === 'string' ? config.cwd.trim() : '',
       }
     }
-    return { found: false, disabled: false, requireMention: undefined }
+    return { found: false, disabled: false, requireMention: undefined, cwd: '' }
   } catch {
     return undefined
   }
@@ -1738,77 +1759,78 @@ function noteWorkspaceOf(target, manager) {
 }
 
 /**
- * patch `SessionManager.prototype.getOrCreate`，把实例记到 state 上。
+ * 给**已导入**的会话模块挂捕获钩子（同步、幂等），两条安装路径共用这一份。
  *
- * 不是「改它的行为」，只是在每次官方建/取会话时留一个引用：冷场触发时拿它
+ * 不是「改它的行为」，只是在官方建会话 / 取会话时留一个引用：冷场触发时拿它
  * 重建被回收的 record（`getOrCreate` 自己会 resume，顺带更新 replyTarget 和
  * lastActivity——后者正好让会话不被立刻再回收一次）。
  *
- * @returns 打上补丁的模块入口数；0 表示 dsh-qqbot 结构变了，冷场功能会停用。
+ * @returns 1 = 打上（或早就打上），0 = 这个模块的结构不认识
  */
+function patchSessionModule(mod, logger) {
+  const proto = mod?.SessionManager?.prototype
+  if (proto === undefined || typeof proto.getOrCreate !== 'function') return 0
+  // off/on 重载换的是本模块实例，dsh-qqbot 的模块按 URL 缓存不会换，
+  // 所以补丁还在；闭包里的 active() 每次都读全局 state，不用重打。
+  if (proto.__dshSuiteSessionHook === true) return 1
+
+  // ── 构造期捕获（主路径）──────────────────────────────────────
+  // 构造函数最后一行会调 `this.registerScopePromptInjection()`
+  // （dsh-qqbot/lib/session/session-manager.js:100），在这里拿 this 是唯一
+  // 「进程一起来就有值」的时机。
+  //
+  // 只靠 getOrCreate 会漏掉最要命的那种情况：冷启动后群里每一条消息都被
+  // 闸门判成不回，就没人走到 getOrCreate，manager 一直是 null，冷场判定
+  // 明明命中（kind: 'missed'）也只能记一条 no-session-manager 然后跳过。
+  // 2026-11-09 实际踩到：14:04 启动后所有消息都是 semantic-no，
+  // 14:17 第一次触发就死在这里。
+  if (proto.__dshSuiteSessionCtor !== true) {
+    const construct = proto.registerScopePromptInjection
+    if (typeof construct === 'function') {
+      proto.registerScopePromptInjection = function registerScopePromptInjection(...args) {
+        try {
+          const target = active()
+          target.sessionManager = this
+          // 官方会话模块的 config 里就有工作区（`resolveAgentCwd(this.config.cwd)`），
+          // 记下来之后 guard / 设置页都不用再去读宿主的 cordis.patch.yml。
+          noteWorkspaceOf(target, this)
+          // 这条日志是「冷场到底能不能工作」的分水岭：有它说明捕获时机对上了，
+          // 没有它（只有 startup 里的 sessionCaptured:false）说明补丁打晚了。
+          target.suite?.logDebug?.({ reason: 'session-captured', allow: true, text: 'SessionManager 已捕获' })
+        } catch {
+          // 存不下不影响会话正常注册
+        }
+        return construct.apply(this, args)
+      }
+      Object.defineProperty(proto, '__dshSuiteSessionCtor', { value: true, enumerable: false })
+    }
+  }
+
+  // ── 兜底捕获 ────────────────────────────────────────────────
+  // 构造期补丁打晚了（例如先起了 dsh-qqbot 再装插件）也还能救：
+  // 下一条放行的消息走 getOrCreate 时顺手记一次。
+  const original = proto.getOrCreate
+  proto.getOrCreate = async function getOrCreate(...args) {
+    const record = await original.apply(this, args)
+    try {
+      const target = active()
+      target.sessionManager = this
+      noteWorkspaceOf(target, this)
+    } catch {
+      // 存不下不影响这次会话
+    }
+    return record
+  }
+  Object.defineProperty(proto, '__dshSuiteSessionHook', { value: true, enumerable: false })
+  return 1
+}
+
+/** 按入口逐个 `import()` 后打钩子（apply 期间的补装路径）。 */
 async function patchSessionEntries(entries, logger) {
   let applied = 0
   for (const entry of entries) {
     try {
-      const mod = await import(pathToFileURL(entry).href)
-      const proto = mod?.SessionManager?.prototype
-      if (proto === undefined || typeof proto.getOrCreate !== 'function') continue
-      // off/on 重载换的是本模块实例，dsh-qqbot 的模块按 URL 缓存不会换，
-      // 所以补丁还在；闭包里的 active() 每次都读全局 state，不用重打。
-      if (proto.__dshSuiteSessionHook === true) {
-        applied += 1
-        continue
-      }
-
-      // ── 构造期捕获（主路径）────────────────────────────────────────
-      // 构造函数最后一行会调 `this.registerScopePromptInjection()`
-      // （dsh-qqbot/lib/session/session-manager.js:100），在这里拿 this 是唯一
-      // 「进程一起来就有值」的时机。
-      //
-      // 只靠 getOrCreate 会漏掉最要命的那种情况：冷启动后群里每一条消息都被
-      // 闸门判成不回，就没人走到 getOrCreate，manager 一直是 null，冷场判定
-      // 明明命中（kind: 'missed'）也只能记一条 no-session-manager 然后跳过。
-      // 2026-11-09 实际踩到：14:04 启动后所有消息都是 semantic-no，
-      // 14:17 第一次触发就死在这里。
-      if (proto.__dshSuiteSessionCtor !== true) {
-        const construct = proto.registerScopePromptInjection
-        if (typeof construct === 'function') {
-          proto.registerScopePromptInjection = function registerScopePromptInjection(...args) {
-            try {
-              const target = active()
-              target.sessionManager = this
-              // 官方会话模块的 config 里就有工作区（`resolveAgentCwd(this.config.cwd)`），
-              // 记下来之后 guard / 设置页都不用再去读宿主的 cordis.patch.yml。
-              noteWorkspaceOf(target, this)
-              // 这条日志是「冷场到底能不能工作」的分水岭：有它说明捕获时机对上了，
-              // 没有它（只有 startup 里的 sessionCaptured:false）说明补丁打晚了。
-              target.suite?.logDebug?.({ reason: 'session-captured', allow: true, text: 'SessionManager 已捕获' })
-            } catch {
-              // 存不下不影响会话正常注册
-            }
-            return construct.apply(this, args)
-          }
-          Object.defineProperty(proto, '__dshSuiteSessionCtor', { value: true, enumerable: false })
-        }
-      }
-
-      // ── 兜底捕获 ────────────────────────────────────────────────
-      // 构造期补丁打晚了（例如先起了 dsh-qqbot 再装插件）也还能救：
-      // 下一条放行的消息走 getOrCreate 时顺手记一次。
-      const original = proto.getOrCreate
-      proto.getOrCreate = async function getOrCreate(...args) {
-        const record = await original.apply(this, args)
-        try {
-          const target = active()
-          target.sessionManager = this
-          noteWorkspaceOf(target, this)
-        } catch {
-          // 存不下不影响这次会话
-        }
-        return record
-      }
-      Object.defineProperty(proto, '__dshSuiteSessionHook', { value: true, enumerable: false })
-      applied += 1
+      applied += patchSessionModule(await import(pathToFileURL(entry).href), logger)
     } catch (error) {
       logger?.warn?.(
         `[qqbot-suite] patch session manager ${entry} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1817,6 +1839,39 @@ async function patchSessionEntries(entries, logger) {
   }
   return applied
 }
+
+/**
+ * 模块求值期就抢着装钩子（异步、不阻塞模块求值），返回打上的模块数。
+ *
+ * 为什么非抢不可：构造钩子只有「在那个进程 new 出 SessionManager **之前**装上」
+ * 才有效。官方插件在自己的 apply 里直接 `new SessionManager(...)`
+ * （dsh-qqbot/lib/gateway/bootstrap.js:36），而本插件的 apply 排在它后面、
+ * 中间还隔着整份配置读写——结果 2026-11-12 之后每个进程都只剩
+ * `sessionManager:true, sessionCaptured:false`：设置页工作区一直为空、
+ * 冷场整段失效（日志里 `idle-skip … no-session-manager`）。
+ *
+ * 能抢到的原因是模块依赖深度：官方那份要先把 index → gateway → bootstrap 一串
+ * 模块加载完才 `new`，而这里在模块求值期就直接 import 会话模块本身，
+ * 少走好几跳（loader 的 entry 是并发加载的，谁先开始谁的模块树先就绪）。
+ * 抢不到也不亏：apply 里那次 `installSessionCapture(ctx)` 照样补，且 loader 锚定的目录更准。
+ *
+ * 刻意**不用** `require(esm)` 同步装：拿不到 `@deepseek-ai/*` 时 require 会把
+ * 这个模块记成加载失败，后面官方插件自己 import 同一个 URL 会直接抛——为了一次
+ * 提前量把机器人弄挂，不值。
+ */
+function startEarlySessionPatch() {
+  try {
+    // 模块求值期没有 ctx，只能按 env 约定猜 profile（缺省 web）；apply 里会用 loader 校正。
+    const entries = sessionEntrypoints(currentProfileDirs())
+    if (entries.length === 0) return Promise.resolve(0)
+    return patchSessionEntries(entries, null).catch(() => 0)
+  } catch {
+    return Promise.resolve(0)
+  }
+}
+
+/** 那次抢装的结果（打上的模块数），只进 startup 调试日志：用来分辨「装上了但没赶上」和「根本没装上」。 */
+const SESSION_EARLY_PATCH = startEarlySessionPatch()
 
 /**
  * 装冷场用的会话捕获补丁：目录定位按 `scanPlan`（loader 锚定优先，env 猜测退路），
@@ -1906,6 +1961,13 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   // 打标记要在 followup 之前：这一轮的 `system-prompt/assemble` 紧接着就会跑，
   // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
   markColdStart(agent)
+  // 判词窗口也在这里开，是自动/手动唯一的共用落点，而且一定早于出站——
+  // 放在外面（`noteFired` / `noteManualFire`）会让「手动触发不置 awaiting」把窗口一起带走。
+  try {
+    target.idleTracker?.noteColdTurn?.(groupId, now)
+  } catch {
+    // 开窗失败不影响这一轮，最坏结果是「不接」漏一句
+  }
   agent.followup(userMessageOf(text))
   return { ok: true, reason: decision.kind }
 }
@@ -2006,6 +2068,123 @@ function startIdleScanner(target, logger) {
   }, IDLE_SCAN_MS)
   timer.unref?.()
   return () => clearInterval(timer)
+}
+
+/**
+ * 设置页「立即回复」的目标群清单：每群一条，按最后一条消息时间倒序。
+ *
+ * 只给摘要（谁、说了什么、那条回没回），不把整份历史送到页面：
+ * 设置页只需要「知道会拿哪条去补」，不是聊天记录查看器。
+ */
+function idleGroupOptions(target, limit = 8) {
+  const list = []
+  try {
+    const tracker = target.idleTracker
+    const day = dayKey(Date.now())
+    for (const groupId of target.historyRing.groupIds()) {
+      const ring = target.historyRing.list(groupId)
+      const last = ring.length > 0 ? ring[ring.length - 1] : null
+      if (last === null || typeof last !== 'object') continue
+      const state = tracker?.stateOf?.(groupId) ?? {}
+      list.push({
+        group: typeof groupId === 'string' ? groupId : String(groupId),
+        lastAt: Number.isFinite(last.at) ? last.at : 0,
+        // 页面直接显示这个字符串（跟冷场记录里那份同一个格式），跨天也分得清。
+        // 没有 at 就给空串，别让 logStampOf 拿「现在」顶上去——那会显示成一个假时间。
+        time: Number.isFinite(last.at) ? logStampOf(last.at) : '',
+        name: typeof last.name === 'string' ? last.name : '',
+        text: typeof last.text === 'string' ? last.text.slice(0, 60) : '',
+        lastIsBot: last.bot === true,
+        answered: last.answered === true,
+        // 「今天已经收手」只影响自动触发；手动点了照样能发，这里只用来解释现状。
+        muted: state.muted === day,
+      })
+    }
+  } catch {
+    return list
+  }
+  list.sort((left, right) => right.lastAt - left.lastAt)
+  return list.slice(0, limit)
+}
+
+/** 「立即回复」失败时给人看的一句话：原因码对设置页没意义，得说清下一步怎么做。 */
+const IDLE_FIRE_FAIL_TEXT = {
+  disabled: '冷场开关没开：先在上面打开并保存，再来点这个。',
+  'no-session-manager': '还没拿到官方会话管理器，发不出去：让它在群里回过一次话，或重启一次机器人进程再试。',
+  'no-agent': '会话记录在，但拿不到 agent（通常刚被回收）：再点一次就好。',
+  'agent-busy': 'agent 正在跑上一轮，等它结束再点。',
+  busy: '上一次触发还没结束，等一秒再点。',
+  'last-is-bot': '最后一条是它自己说的，冷场判定不认这种。按这个规则这里没有可补的消息。',
+  empty: '这个群还没有聊天记录，没有可以补的消息。',
+}
+
+/**
+ * 设置页「立即回复」：不管阈值、冷却、日上限，现在就拿这个群最后一条消息跑一次冷场触发。
+ *
+ * 复用 `fireIdle` 那一整条链路（`manager.getOrCreate` → `agent.followup` → 官方出站），
+ * 所以群里看到的效果跟自动触发完全一样：说不说、说什么仍然由 agent 自己定，
+ * 空输出就是什么都不发。被按钮替代的只有「该不该触发」这一步判断。
+ *
+ * @returns `{ ok, reason?, message }`：`message` 是给人看的一句话，页面直接显示。
+ */
+async function fireIdleNow(target, groupId) {
+  const fail = (reason, message) => ({ ok: false, reason, message })
+  if (target.idle?.enabled !== true) return fail('disabled', IDLE_FIRE_FAIL_TEXT.disabled)
+  const manager = target.sessionManager
+  if (manager === null || manager === undefined || typeof manager.getOrCreate !== 'function') {
+    return fail('no-session-manager', IDLE_FIRE_FAIL_TEXT['no-session-manager'])
+  }
+  const ring = target.historyRing.list(groupId)
+  const last = ring.length > 0 ? ring[ring.length - 1] : null
+  if (last === null || typeof last !== 'object') return fail('empty', IDLE_FIRE_FAIL_TEXT.empty)
+  if (last.bot === true) return fail('last-is-bot', IDLE_FIRE_FAIL_TEXT['last-is-bot'])
+  if (target.idleBusy.has(groupId)) return fail('busy', IDLE_FIRE_FAIL_TEXT.busy)
+
+  const now = Date.now()
+  // 跟 decideIdle 同一套判据：没被回过的走「补回」，否则让它自己找话。
+  const kind = target.idle.recallMissed !== false && last.answered !== true ? 'missed' : 'chat'
+  const decision = { kind, entry: last, reason: 'manual' }
+  const summary = {
+    at: now,
+    group: groupId,
+    kind,
+    minutes: target.idle?.minutes,
+    sender: typeof last.senderId === 'string' ? last.senderId : '',
+    name: typeof last.name === 'string' ? last.name : '',
+    text: typeof last.text === 'string' ? last.text.slice(0, 80) : '',
+    // 页面上要能区分「自动触发」和「我点的」。
+    trigger: 'manual',
+  }
+  target.idleBusy.add(groupId)
+  try {
+    const result = await fireIdle(target, manager, groupId, decision, ring, now)
+    if (result.ok === true) {
+      // 记一次「这条处理过了」：不占当天额度、不置 await 标记（见 IdleTracker.noteManualFire）。
+      try {
+        target.idleTracker.noteManualFire(groupId, last, now)
+      } catch {
+        // 记账失败不影响已经发出去的那一轮
+      }
+      logIdle(target, groupId, decision, result.reason, now, true)
+      noteIdleRecord(target, { ...summary, ok: true, reason: result.reason })
+      return {
+        ok: true,
+        reason: result.reason,
+        message: '已经交给 agent 了：这一轮说不说、说什么由它自己定，空输出就是群里什么都不发。',
+      }
+    }
+    // 失败也留痕：点完按钮什么都没发生、日志里也没有，是最难查的那种。
+    logIdleOnce(target, groupId, decision, result.reason, now)
+    noteIdleRecord(target, { ...summary, ok: false, reason: result.reason })
+    return fail(result.reason, IDLE_FIRE_FAIL_TEXT[result.reason] ?? `没发出去（${result.reason}）。`)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    logIdleOnce(target, groupId, decision, message, now)
+    noteIdleRecord(target, { ...summary, ok: false, reason: message })
+    return fail(message, `触发失败：${message}`)
+  } finally {
+    target.idleBusy.delete(groupId)
+  }
 }
 
 // ── 出站格式：这条回复发 markdown 还是纯文本（档位见 config.js: REPLY_FORMATS）──
@@ -2385,6 +2564,13 @@ async function install(ctx) {
   const official = plan.facts === undefined
     ? 'unknown'
     : plan.facts.found !== true ? 'missing' : plan.facts.disabled === true ? 'disabled' : 'loaded'
+  // 工作区的「配置值」交给套件：设置页回显、guard 算受管目录都拿它，
+  // 不用等机器人建立第一个会话（运行期观测值到了会盖过它，见 snapshot()）。
+  try {
+    active().suite?.noteOfficialCwd?.(plan.facts?.cwd)
+  } catch {
+    // 记不下不影响闸门
+  }
   active().suite?.logDebug?.({
     reason: 'gate-install',
     allow: true,
@@ -2433,6 +2619,8 @@ export async function apply(ctx) {
   }
 
   const mergeNow = mergeConfig(state)
+  // 模块求值期那次抢装（见 startEarlySessionPatch）：这里只等结果，好写进启动日志。
+  const earlyPatch = await SESSION_EARLY_PATCH
   // 冷场要拿 dsh-qqbot 的会话管理器：patch 一次，之后每次官方建/取会话都会留下引用。
   let sessionHooks = 0
   try {
@@ -2463,14 +2651,29 @@ export async function apply(ctx) {
     idleGroups: state.idleTracker?.groups?.size ?? 0,
     sessionManager: sessionHooks > 0,
     sessionCaptured: active().sessionManager !== null,
-    // 工作区来源只有这一条（manager.config.cwd）。空串 = 还没捕获到，
-    // 这时 guard 的 deny 会延后到第一次会话建立——翻日志能直接看出是哪种情况。
-    botWorkspace: active().suite?.botWorkspace?.() ?? '',
+    // 模块求值期那次抢装打上了几个模块。0 = 抢装没成功（只能等 apply 里补，
+    // 而那时官方插件通常已经 new 过 SessionManager 了），跟 sessionCaptured 一起看。
+    sessionEarly: earlyPatch,
+    // 工作区：观测值（manager.config.cwd）到了就是它，没到就是官方配置里的 cwd。
+    // 两个都空才是真不知道——翻日志能直接看出是哪种情况。
+    botWorkspace: active().suite?.effectiveWorkspace?.() ?? '',
     slashIds: state.slashAllow.size,
     text: 'qqbot-suite gate ready',
   })
 
   suite.setRecentProvider((groupId) => recentTexts(active(), groupId))
+
+  // 设置页「立即回复」：把「现在就对某个群触发一次冷场」这件事挂到套件上。
+  // 页面只认 qqbotSuite 一个服务，不去 import gate，省得把两个子插件耦在一起；
+  // 闭包里读 `active()`，重载后旧钩子也不会指向过期的 state。
+  try {
+    suite.setIdleHooks?.({
+      groups: () => idleGroupOptions(active()),
+      fireNow: (groupId) => fireIdleNow(active(), groupId),
+    })
+  } catch {
+    // 套件版本老（没有 setIdleHooks）就只是少一个按钮
+  }
 
   // 超时看门狗靠这两个 agent 事件把「群」和「agent」配对 / 在轮末停表。
   // 它们是 agent 作用域派发的，根作用域监听器必须带 global 才收得到。
@@ -2602,6 +2805,9 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   setIdleManager: (manager) => {
     active().sessionManager = manager ?? null
   },
+  // 设置页「立即回复」的两半：群候选 + 现在触发一次（测试直接打这两条）。
+  idleGroupOptions: () => idleGroupOptions(active()),
+  fireIdleNow: (groupId) => fireIdleNow(active(), groupId),
   /** 冷场窗口内的「不接」判定（发送前兜底用，见 isIdleLabel）。 */
   isIdleLabel: (scope, targetId, text) => isIdleLabel(active(), scope, targetId, text),
   // 造官方 user 消息要宿主 llm：测试里注入假模块，省得依赖真实宿主安装。

@@ -44,6 +44,15 @@ export const IDLE_COOLDOWN_DEFAULT_MIN = 60
  */
 export const IDLE_SILENCE_MS = 30 * 60_000
 /**
+ * 冷场那一轮的「判词窗口」时长：从把这一轮交给 agent 起算，到它把话说完为止。
+ *
+ * 这段时间里单独一句「不接」是决策标签漏成了正文（见 `isIdleSilence`），要当空输出吞掉。
+ * **不是**静音护栏：`IDLE_SILENCE_MS` 管「说完没人接就当天收手」，两者曾经共用一个
+ * `awaiting` 字段，结果手动触发不置它 → 判词窗口跟着一起没了（2026-11-15 修）。
+ * 有人说话就清（`noteInbound`），所以这里只是兜底上限，10 分钟够一轮跑完还有余量。
+ */
+export const IDLE_LABEL_MS = 10 * 60_000
+/**
  * 超过这么久没动静就不算「冷场」了，算这个群今天没人。
  * 没有这条的话，重启后回填的历史群、或者一整天没人说话的群，都会在早上 9 点
  * 齐刷刷被搭话一遍——那不是防冷场，是定时广播。
@@ -54,6 +63,20 @@ export const IDLE_STALE_MS = 3 * 60 * 60_000
 export function dayKey(at) {
   const date = new Date(Number.isFinite(at) ? at : Date.now())
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+/**
+ * 本地时间戳（`YYYY-MM-DD HH:mm:ss`）：冷场记录落盘时随行写一份。
+ *
+ * 记录里原本只有 `at`（epoch 毫秒），设置页也只显示时分秒——跨天之后
+ * 「昨晚 23:50 那条」和「今早 08:10 那条」在页面上长得一样，判断不了顺序。
+ * 落盘再带一份可读时间，是因为人直接看 `logs/idle-recent.jsonl` 时不会去换算毫秒。
+ */
+export function logStampOf(at) {
+  const date = new Date(Number.isFinite(at) ? at : Date.now())
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + ` ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 /** 小时是否落在活跃时段里。start === end 视为全天。 */
@@ -86,6 +109,8 @@ function newGroupState() {
     /** 主动发言后是否还在等有人接 */
     awaiting: false,
     awaitingAt: 0,
+    /** 最近一次冷场开口的时刻（判词窗口起点，与 `awaiting` 无关） */
+    labelAt: 0,
     /** 当天不再主动说话（日期键） */
     muted: '',
   }
@@ -110,12 +135,25 @@ export class IdleTracker {
     return state
   }
 
-  /** 群里有人说话：之前那条被拦的就不再是「没人接」了。 */
+  /** 群里有人说话：之前那条被拦的就不再是「没人接」了，判词窗口也一起关。 */
   noteInbound(groupId) {
     const state = this.stateOf(groupId)
     state.pending = null
     state.awaiting = false
     state.awaitingAt = 0
+    state.labelAt = 0
+  }
+
+  /**
+   * 这一轮已经交给 agent 了（自动触发和设置页「立即回复」共用）。
+   *
+   * 只开判词窗口，**不动 `awaiting`**：后者负责「说完没人接就当天收手」，
+   * 手动点一次就置它会顺手把该群静音一整天（见 `noteManualFire`）。
+   * 早于 `followup` 调用，才能保证出站时窗口已经开着。
+   */
+  noteColdTurn(groupId, now) {
+    const state = this.stateOf(groupId)
+    state.labelAt = Number.isFinite(now) ? now : Date.now()
   }
 
   /** 机器人自己说了话：同样让 pending 作废（它已经参与了这段对话）。 */
@@ -164,6 +202,23 @@ export class IdleTracker {
     state.muted = dayKey(now)
     state.awaiting = false
     state.awaitingAt = 0
+  }
+
+  /**
+   * 设置页「立即回复」触发成功后的记账。
+   *
+   * 和 `noteFired` 只差两件事，但两件都关键：
+   *   - **不动 `count`**：手动点一次不该吃掉当天的主动发言额度；
+   *   - **不置 `awaiting`**：那个标记配合 `IDLE_SILENCE_MS` 会「没人接就当天收手」，
+   *     手动试一次就把冷场静音一整天，等于帮了个倒忙。
+   * 必须记的仍然要记：`lastHandled` 挡住 30 秒后扫描器把同一条再补一次，
+   * `lastFireAt` 让冷却窗口照常生效。
+   */
+  noteManualFire(groupId, entry, now) {
+    const state = this.stateOf(groupId)
+    state.lastHandled = keyOf(entry)
+    state.lastFireAt = Number.isFinite(now) ? now : Date.now()
+    state.pending = null
   }
 
   /**
@@ -344,6 +399,18 @@ export function isIdleSilence(text) {
   if (s === '' || s.length > 10) return false
   const inner = s.replace(/^[（(\[【]/, '').replace(/[）)\]】]$/, '').trim()
   return IDLE_LABEL_PATTERNS.some((re) => re.test(inner))
+}
+
+/**
+ * 这一轮是否还在冷场判词窗口里（`isIdleLabel` 的判据，纯读，不改状态）。
+ *
+ * 窗口由 `noteColdTurn()` 开、`noteInbound()` 关，`IDLE_LABEL_MS` 兜底。
+ * 和 `awaiting` 完全解耦：手动触发不置 `awaiting`，但照样进这个窗口。
+ */
+export function isLabelWindow(state, now = Date.now()) {
+  if (state === null || typeof state !== 'object') return false
+  const at = Number.isFinite(state.labelAt) ? state.labelAt : 0
+  return at > 0 && now - at <= IDLE_LABEL_MS
 }
 
 /**
