@@ -7,10 +7,16 @@
  *   - 运行状态：自动识别的机器人名字、语义模型、最近一次判断。
  *
  * 视觉跟 Harness 自己的设置页对齐（2026-11）：
- *   - 优先用 Harness 内置的 UI 原语（Switch / SegmentedControl / Tag / 图标）；
+ *   - 控件一律优先用 Harness 内置的 UI 原语：Switch / Tag / Button / Pill / Menu /
+ *     Input / CodeBlock / SegmentedControl / SegmentedTabs / Tooltip / 图标。
  *     它们由前端 bundle 注册在模块表里，可以 require 到，缺了就退回本地实现；
- *   - 版式照抄 Harness 设置行的尺寸：行高 padding 16px 0、.5px 分隔线、
- *     14px/22px 标题 + 12px/18px 描述、右侧 36px 高的胶囊控件。
+ *   - 自己写的只剩原语里**确实没有**的版式件（设置行、分组名、textarea、折叠块、
+ *     三张模式卡、状态表），尺寸照抄 Harness 设置行：padding 16px 0、.5px 分隔线、
+ *     14px/22px 标题 + 12px/18px 描述。
+ *   - 为什么数字/文字输入用 Input 而不是 SettingsValueField：后者是「label 在上、
+ *     全宽输入、hint 在下」的整字段版式，套到这一页会在每行标题下面再重复一次标题，
+ *     并且丢掉「秒 / 分钟 / token」这些单位后缀；官方 ui-theme 的 FontSizeRow 也是
+ *     「右侧紧凑数字 + 单位」，跟这里的行版式一致。
  *
  * 宿主路由：GET /api/qqbot-suite/state、POST /api/qqbot-suite/config。
  */
@@ -29,6 +35,15 @@ window.__ModuleLoader__.load({
         return null
       }
     })()
+
+    /**
+     * 原语在不在，只看是不是空。
+     * 别写 `typeof ui.X === 'function'`：宿主里 Button / Input 是 React.forwardRef 产出的
+     * **对象**（`{ $$typeof, render }`），typeof 是 'object'，那样判会永远走兜底。
+     * 2026-11-18 设置页「数字框被撑到 240px、同一行的说明被挤成一条竖线」就是它把 Input
+     * 判成了没有。函数组件和 forwardRef 对象都是合法元素类型，所以这里只判空。
+     */
+    const hasPrimitive = (name) => ui !== null && ui[name] !== null && ui[name] !== undefined
 
     const STATE_PATH = '/api/qqbot-suite/state'
     const CONFIG_PATH = '/api/qqbot-suite/config'
@@ -156,25 +171,21 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-state-error-primary, #b42318);
   font-size: 12px; line-height: 16px; white-space: nowrap;
 }
-.qs-num-bad { color: var(--dsw-alias-state-error-primary, #b42318); }
-.qs-num {
-  box-sizing: border-box; width: 84px; height: 36px; padding: 0 6px;
-  border: none; border-radius: var(--dsw-radius-md, 8px);
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  color: var(--dsw-alias-label-primary, #0f1115);
-  font: inherit; font-size: 14px; line-height: 22px; text-align: center;
-  font-variant-numeric: tabular-nums; outline: none; -moz-appearance: textfield;
+/* 单位后缀（秒 / 分钟 / 条 / token）：始终跟数字同一行。
+   「分钟」两个汉字在 flex 里是可断行的（min-content 只有一个字宽），空间一紧就折成两行。 */
+.qs-unit {
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-size: 14px; line-height: 22px;
+  white-space: nowrap; flex: none;
 }
-.qs-num::-webkit-outer-spin-button, .qs-num::-webkit-inner-spin-button {
-  -webkit-appearance: none; margin: 0;
-}
-.qs-num:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
-.qs-num:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d6bfe));
-  outline-offset: -2px;
-}
-.qs-unit { color: var(--dsw-alias-label-secondary, #61666b); font-size: 14px; line-height: 22px; }
 
+/* 文字/数字输入一律用官方 Input 原语（外层 span 32px 描边框 + 内层无边框 input）。
+   原语把 className 挂在**外层**，所以宽度、内层对齐只能由调用方这样补。 */
+.qs-inputbox { width: 100%; }
+.qs-grow { flex: 1; min-width: 0; }
+
+/* 兜底输入框：只在拿不到 Input 原语时出现（数字框复用 .qs-numbox 的宽度）。
+   保持套件原来的实底胶囊长相，缺原语时页面不至于散架。 */
 .qs-input {
   box-sizing: border-box; width: 100%; min-width: 240px; height: 36px; padding: 0 12px;
   border: none; border-radius: var(--dsw-radius-md, 8px);
@@ -187,7 +198,18 @@ window.__ModuleLoader__.load({
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d6bfe));
   outline-offset: -2px;
 }
-.qs-input-inline { min-width: 260px; width: auto; }
+
+/* 数字框：84px、居中、去掉 spinner。**必须写在 .qs-input 后面**——
+   兜底路径渲染的是 <input class="qs-input qs-numbox">，两条规则同权重、顺序定胜负。
+   写在前面会被 .qs-input 的 min-width:240px / width:100% 顶掉：一个数字框 240px，
+   两个数字框（活跃时段）就是 500 多，同一行的说明被压成十几个字就断行。 */
+.qs-numbox { box-sizing: border-box; width: 84px; min-width: 0; text-align: center; }
+.qs-numbox input { width: 100%; text-align: center; font-variant-numeric: tabular-nums; }
+.qs-numbox input::-webkit-outer-spin-button,
+.qs-numbox input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+/* 越界：原语的描边在外层 span 上，用附加类点红；兜底路径没有描边，改成红字。 */
+.qs-numbox.qs-numbox-bad { border-color: var(--dsw-alias-state-error-primary, #b42318); }
+.qs-input.qs-numbox-bad { color: var(--dsw-alias-state-error-primary, #b42318); }
 
 /* 多行：Harness 的独立字段样式（.5px 描边 + 圆角 md），不叠胶囊底色。 */
 .qs-textarea {
@@ -248,6 +270,10 @@ window.__ModuleLoader__.load({
 /* 语义调试 / 漏判标记 */
 .qs-block { display: flex; flex-direction: column; gap: 10px; padding: 16px 0; border-bottom: .5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.08)); }
 .qs-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+/* 思考过程 / 提交给模型的原文：走官方 CodeBlock（自带语言条、复制按钮、代码底色）。
+   它自己没有限高，长思考会把页面拉爆，所以外面套一层限高容器。 */
+.qs-code { max-height: 320px; overflow: auto; border-radius: var(--dsw-radius-md, 8px); }
+/* 兜底：拿不到 CodeBlock 时才用这个原生 pre。 */
 .qs-reasoning {
   margin: 0; padding: 10px 12px; max-height: 320px; overflow: auto;
   border: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.15));
@@ -352,14 +378,47 @@ window.__ModuleLoader__.load({
 /* 起止时间同一行：两个数字框 + 一字线。 */
 .qs-hours { display: inline-flex; align-items: flex-start; gap: 8px; }
 .qs-prompt-body { padding: 8px 0 4px; }
-.qs-prompt-item { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.08)); }
-.qs-prompt-item:last-of-type { border-bottom: none; }
-.qs-prompt-label { flex: 0 0 170px; font-size: 13px; }
-.qs-prompt-text { flex: 1; font-size: 12px; opacity: .72; word-break: break-all; }
+/* 第一层：功能模块下拉。触发器照抄 locale 插件 LanguageRow 的 .selector
+   （36px 胶囊、module-platform 底、radius-md、0 14px、14/22 字号）；
+   浮层交给宿主 Menu 原语渲染，这里不画。 */
+.qs-prompt-filters { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.qs-prompt-filter-name { flex: 0 0 auto; font-size: 13px; color: var(--dsw-alias-label-secondary, #61666b); }
+.qs-selector {
+  box-sizing: border-box; display: inline-flex; align-items: center; gap: 12px;
+  height: 36px; padding: 0 14px; border: none; border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: inherit; font-size: 14px; line-height: 22px;
+  cursor: pointer; max-width: 100%;
+}
+.qs-selector:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.qs-selector-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 原生 select 里 chevron 是绝对定位盖在右边缘的；胶囊里它要参与 flex 排布，
+   颜色也跟随按钮文字（官方就是 currentColor 的普通图标）。 */
+.qs-selector .qs-chevron { position: static; right: auto; color: inherit; flex: none; }
+/* 第二层与第一层同款：都是宿主 Menu 的触发器胶囊，浮层由它渲染；
+   两行之间只留 8px，别让两个下拉看着像两块独立设置。 */
+.qs-prompt-filters + .qs-prompt-filters { margin-top: 0; }
 .qs-prompt-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+/* 编辑区抬头：完整名称 + 状态；窄屏折行，别让状态把名称挤没。 */
+.qs-prompt-editor-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.qs-prompt-editor-name { font-size: 13px; font-weight: 500; min-width: 0; word-break: break-all; }
+.qs-prompt-state { flex: 0 0 auto; font-size: 12px; opacity: .7; line-height: 19px; }
+/* 已经改过的条目用星号标记：颜色提亮，避免只靠一个字符被漏看。 */
+.qs-prompt-changed { opacity: 1; color: var(--dsw-alias-state-warn-primary, #8a5a00); }
 .qs-prompt-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+/* 不可改清单：折叠展示，避免占常显高度。 */
+.qs-prompt-locked { margin-top: 16px; border-top: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.08)); padding-top: 10px; }
+.qs-prompt-locked summary { font-size: 13px; cursor: pointer; }
+.qs-prompt-locked ul { margin: 8px 0 0 18px; padding: 0; }
+.qs-prompt-locked li { font-size: 12px; opacity: .75; line-height: 1.7; word-break: break-all; }
 /* 「谨慎」提醒：只在选中带 caution 的条目时出现，不占常显高度。 */
 .qs-caution { color: var(--dsw-alias-state-warn-primary, #8a5a00); }
+/* 「去哪改」指路：默认收起，只在想弄清「这句为什么改不了」时才展开。 */
+.qs-guide-fold { margin: 0 0 12px; }
+.qs-guide-fold > summary { font-size: 12px; cursor: pointer; color: var(--dsw-alias-label-secondary, #61666b); }
+.qs-guide-fold[open] > summary { margin-bottom: 8px; }
+.qs-guide-fold .qs-guide { margin: 0; }
 /* 「去哪改」指路：两条不在这里生效的东西，给出去处，免得在白填的地方反复试。 */
 .qs-guide { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-module-platform, #f5f6f7); }
 .qs-guide-row { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 18px; }
@@ -402,12 +461,16 @@ window.__ModuleLoader__.load({
      *
      * 语义判断以前只在语义模式下出现，切走要弹确认、还会把没保存的参数一起丢掉；
      * 改成常驻后那套「丢弃确认」整段删掉了，见 requestMode。
+     *
+     * id / panelId 是给 SegmentedTabs 用的：它把 item.id 放在页签按钮上、
+     * 把 item.panelId 填进 aria-controls。四个页签共用下面那一个 tabpanel，
+     * 所以 panelId 指向同一个固定 id，无障碍引用才不会指向不存在的节点。
      */
     const TABS = [
-      { value: 'rhythm', label: '回复与节奏' },
-      { value: 'contents', label: '消息与上下文' },
-      { value: 'semantic', label: '语义判断' },
-      { value: 'runtime', label: '权限与运行' },
+      { value: 'rhythm', label: '回复与节奏', id: 'qs-tab-rhythm', panelId: 'qs-panel' },
+      { value: 'contents', label: '消息与上下文', id: 'qs-tab-contents', panelId: 'qs-panel' },
+      { value: 'semantic', label: '语义判断', id: 'qs-tab-semantic', panelId: 'qs-panel' },
+      { value: 'runtime', label: '权限与运行', id: 'qs-tab-runtime', panelId: 'qs-panel' },
     ]
 
     const IMAGE_MODES = [
@@ -513,8 +576,15 @@ window.__ModuleLoader__.load({
     }
 
     // ── 内置原语 + 兜底 ───────────────────────────────────────────────
-    // Harness 的 Switch / Tag 签名：<Switch checked onChange(label) label />、
-    // <Tag tone="neutral" />；图标组件吃 { size, className }。
+    // 签名（当前 DSH 版本）：
+    //   Switch  { checked, onChange(next), label, title }
+    //   Tag     { tone: outline|neutral|quiet|success|info|warning|danger }
+    //   Button  { variant: primary|ghost|outline|toolbar|icon, size: md|sm, disabled, onClick }
+    //   Pill    { active, onClick, children }（有 onClick 才是 button，否则是 span）
+    //   Menu    { open, anchor(元素), items:[{id,label}], selectedId, onSelect(id), onClose, align, portal }
+    //   Input   { value, onChange, type, className(挂在外层 span 上), ...rest 给内层 input }
+    //   CodeBlock { code, lang, wrap, showHeader, copyLabel, copiedLabel }
+    // 图标组件吃 { size, className }。
     function Icon(name, size) {
       const component = ui?.[name]
       if (component === undefined || component === null) return null
@@ -527,7 +597,7 @@ window.__ModuleLoader__.load({
     }
 
     function Toggle(props) {
-      if (typeof ui?.Switch === 'function') {
+      if (hasPrimitive('Switch')) {
         return h(ui.Switch, {
           checked: props.checked === true,
           onChange: (next) => props.onChange(next),
@@ -548,14 +618,14 @@ window.__ModuleLoader__.load({
     }
 
     function Tag(props) {
-      if (typeof ui?.Tag === 'function') {
+      if (hasPrimitive('Tag')) {
         return h(ui.Tag, { tone: props.tone ?? 'neutral' }, props.children)
       }
       return h('span', { className: 'qs-msg' }, props.children)
     }
 
     function Segmented(props) {
-      if (typeof ui?.SegmentedControl === 'function') {
+      if (hasPrimitive('SegmentedControl')) {
         return h(ui.SegmentedControl, {
           id: props.id,
           value: props.value,
@@ -579,7 +649,7 @@ window.__ModuleLoader__.load({
      * 拿不到原语就退回下拉，绝不让页面挂掉。
      */
     function Tabs(props) {
-      const body = typeof ui?.SegmentedTabs === 'function'
+      const body = hasPrimitive('SegmentedTabs')
         ? h(ui.SegmentedTabs, {
             items: props.items,
             value: props.value,
@@ -631,7 +701,7 @@ window.__ModuleLoader__.load({
       const text = props.text ?? ''
       const icon = Icon('IconInfoOutlineRegular', 14)
       const glyph = icon ?? '?'
-      if (typeof ui?.Tooltip === 'function') {
+      if (hasPrimitive('Tooltip')) {
         return h(ui.Tooltip, {
           label: text,
           side: 'top',
@@ -682,22 +752,89 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** 保存按钮：内置 Button 有就用它，否则退回本地样式按钮。 */
+    /**
+     * 操作按钮：一律走官方 Button（primary = 保存这类主操作，outline = 页内小操作）。
+     * 官方的 outline+sm 就是 28px 高、0 10px 内边距、.5px 内描边，和以前手写的
+     * .qs-mini 几乎重合，所以这次换过去没有版式变化。拿不到原语才退回 .qs-mini。
+     */
     function ActionButton(props) {
-      if (typeof ui?.Button === 'function') {
+      if (hasPrimitive('Button')) {
         return h(ui.Button, {
           variant: props.variant ?? 'primary',
           size: props.size,
           disabled: props.disabled === true,
+          title: props.title,
           onClick: props.onClick,
         }, props.children)
       }
       return h('button', {
         type: 'button',
         className: 'qs-mini',
+        title: props.title,
         disabled: props.disabled === true,
         onClick: props.onClick,
       }, props.children)
+    }
+
+    /**
+     * 按下态的标签按钮（「该回 / 不回」这种再点一次取消的）。
+     * 官方 Pill 自带 interactive + active 两态（active = 描边 + 提亮），正是这里要的语义，
+     * 不必再拿一个 button 手写 data-on 描边。
+     */
+    function PressedPill(props) {
+      if (hasPrimitive('Pill')) {
+        return h(ui.Pill, {
+          active: props.active === true,
+          disabled: props.disabled === true,
+          title: props.title,
+          'aria-pressed': props.active === true,
+          onClick: props.onClick,
+        }, props.children)
+      }
+      return h('button', {
+        type: 'button',
+        className: 'qs-mini',
+        'data-on': props.active === true,
+        'aria-pressed': props.active === true,
+        disabled: props.disabled === true,
+        title: props.title,
+        onClick: props.onClick,
+      }, props.children)
+    }
+
+    /**
+     * 下拉：官方 Menu（浮层、勾选、Esc / 点外部关闭、键盘导航都是它的），
+     * 触发器沿用 locale 插件 LanguageRow 的 .selector 胶囊。受控组件，open 由这里给。
+     * 没有 Menu 原语时退回原生 select —— 少一个浮层，但下拉本身还能用。
+     */
+    function MenuSelect(props) {
+      const [open, setOpen] = react.useState(false)
+      if (!hasPrimitive('Menu')) return h(Select, props)
+      const current = props.options.find((item) => item.value === props.value)
+      const anchor = h('button', {
+        id: props.id,
+        type: 'button',
+        className: 'qs-selector',
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        'aria-label': props.ariaLabel,
+        onClick: () => setOpen((value) => !value),
+      },
+        h('span', { className: 'qs-selector-text' }, current?.label ?? ''),
+        Chevron())
+      return h(ui.Menu, {
+        open,
+        anchor,
+        items: props.options.map((item) => ({ id: item.value, label: item.label })),
+        selectedId: props.value,
+        onSelect: (next) => {
+          setOpen(false)
+          props.onChange(next)
+        },
+        onClose: () => setOpen(false),
+        align: 'start',
+        portal: true,
+      })
     }
 
     function Select(props) {
@@ -713,29 +850,80 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 单行输入：官方 Input 原语（外层 32px 描边框 + 内层无边框 input）。
+     * 4 个用点都在这，宽度靠 wrapClass（.qs-inputbox 铺满 / .qs-grow 撑满剩余）。
+     */
+    function TextInput(props) {
+      const shared = {
+        id: props.id,
+        type: props.type ?? 'text',
+        value: props.value,
+        placeholder: props.placeholder,
+        maxLength: props.maxLength,
+        spellCheck: props.spellCheck,
+        autoComplete: 'off',
+        'aria-label': props.ariaLabel,
+        onChange: props.onChange,
+      }
+      if (hasPrimitive('Input')) {
+        return h(ui.Input, { ...shared, className: props.wrapClass })
+      }
+      return h('input', {
+        ...shared,
+        className: `qs-input${props.wrapClass === undefined ? '' : ` ${props.wrapClass}`}`,
+      })
+    }
+
     function NumberField(props) {
-      // 越界就地提示，不等到保存：输入框里的数字变红 + 下方一行「超出 min–max」。
+      // 越界就地提示，不等到保存：输入框描边变红 + 下方一行「超出 min–max」。
       // 留空或非数字不在这里判（保存时按默认值兜底），只提示真的越界的值。
       const text = props.value === null || props.value === undefined ? '' : String(props.value).trim()
       const number = Number(text)
       const invalid = text !== '' && Number.isFinite(number) && (number < props.min || number > props.max)
+      // 越界原因要给读屏接上：原来的 aria-invalid 只说明「错了」，说不出错在哪。
+      const errId = `${props.id}-err`
+      const shared = {
+        id: props.id,
+        type: 'number',
+        min: props.min,
+        max: props.max,
+        step: props.step,
+        value: props.value,
+        'aria-invalid': invalid ? 'true' : undefined,
+        'aria-describedby': invalid ? errId : undefined,
+        onChange: (event) => props.onChange(event.target.value),
+      }
       return h('span', { className: 'qs-numfield' },
         h('span', { className: 'qs-numwrap' },
-          h('input', {
-            id: props.id,
-            className: `qs-num${invalid ? ' qs-num-bad' : ''}`,
-            type: 'number',
-            min: props.min,
-            max: props.max,
-            step: props.step,
-            value: props.value,
-            'aria-invalid': invalid ? 'true' : undefined,
-            onChange: (event) => props.onChange(event.target.value),
-          }),
+          hasPrimitive('Input')
+            ? h(ui.Input, { ...shared, className: `qs-numbox${invalid ? ' qs-numbox-bad' : ''}` })
+            : h('input', { ...shared, className: `qs-input qs-numbox${invalid ? ' qs-numbox-bad' : ''}` }),
           props.unit ? h('span', { className: 'qs-unit' }, props.unit) : null
         ),
-        invalid ? h('span', { className: 'qs-field-err' }, `超出 ${props.min}–${props.max}，请重新输入`) : null
+        invalid
+          ? h('span', { id: errId, className: 'qs-field-err' }, `超出 ${props.min}–${props.max}，请重新输入`)
+          : null
       )
+    }
+
+    /**
+     * 长文本（思考过程 / 提交给模型的 system + prompt）：官方 CodeBlock，
+     * 白得语言条和复制按钮；外面套 .qs-code 限高，免得长思考把设置页拉爆。
+     */
+    function CodeText(props) {
+      if (hasPrimitive('CodeBlock')) {
+        return h('div', { className: 'qs-code' },
+          h(ui.CodeBlock, {
+            code: props.code,
+            lang: props.lang,
+            wrap: true,
+            copyLabel: '复制',
+            copiedLabel: '已复制',
+          })
+        )
+      }
+      return h('pre', { className: 'qs-reasoning' }, props.code)
     }
 
     function ModeCube(props) {
@@ -843,6 +1031,11 @@ window.__ModuleLoader__.load({
       // 下拉里的分组顺序与标题；条目自带 group 字段，两边都缺时退回平铺。
       const [promptGroups, setPromptGroups] = react.useState([])
       const [promptOverrides, setPromptOverrides] = react.useState({})
+      // 两级筛选的第一级：选了哪个分组（''=没选，默认停第一组）。
+      const [promptGroup, setPromptGroup] = react.useState('')
+      // 两级下拉的展开状态（宿主 Menu 是受控组件，open 由调用方给）。
+      const [groupOpen, setGroupOpen] = react.useState(false)
+      const [pickOpen, setPickOpen] = react.useState(false)
       const [promptPick, setPromptPick] = react.useState('')
       const [promptDraft, setPromptDraft] = react.useState('')
       const [busy, setBusy] = react.useState(false)
@@ -852,6 +1045,37 @@ window.__ModuleLoader__.load({
       const [needNew, setNeedNew] = react.useState(false)
       // 大区页签：固定四格，只在会话内记用户选了哪一格（不落盘）。
       const [viewRaw, setViewRaw] = react.useState(TABS[0].value)
+
+      /**
+       * 第二层下拉的限高。
+       *
+       * 宿主的 Menu 浮层是 portal 到 document.body 的，祖先链断了，局部 CSS 变量传不进
+       * 去；能控的只有 `--dsh-anchored-max-height`——`.scrollable` 的 max-height 就取它
+       * （另一条路是 100dvh，条目多时能拉满一屏）。所以打开期间临时把它压到 264px，
+       * 关闭还原。浮层本身仍由宿主渲染：阴影、圆角、滚动条、勾选、点外部关闭都不归我们。
+       *
+       * 必须在 `setPickOpen(true)` **之前**同步设置：Menu 的定位在 layoutEffect 里量
+       * 列表高度，晚一帧它就会按未限高的全高算位置，把列表推到触发器上方。
+       */
+      const menuMaxRef = react.useRef(null)
+      const restoreMenuMax = () => {
+        if (menuMaxRef.current === null) return
+        const root = document.documentElement
+        if (menuMaxRef.current === '') root.style.removeProperty('--dsh-anchored-max-height')
+        else root.style.setProperty('--dsh-anchored-max-height', menuMaxRef.current)
+        menuMaxRef.current = null
+      }
+      const clampMenuMax = () => {
+        if (menuMaxRef.current !== null) return
+        const root = document.documentElement
+        menuMaxRef.current = root.style.getPropertyValue('--dsh-anchored-max-height')
+        root.style.setProperty('--dsh-anchored-max-height', '264px')
+      }
+      react.useEffect(() => {
+        if (!pickOpen) restoreMenuMax()
+      }, [pickOpen])
+      // 组件卸载（切页签、收起整块）时别把变量留在 html 上：那会顺手限到别的菜单。
+      react.useEffect(() => () => restoreMenuMax(), [])
 
       const applyState = (next) => {
         if (next === null || next === undefined) return
@@ -1275,7 +1499,6 @@ window.__ModuleLoader__.load({
           const data = await response.json().catch(() => null)
           if (response.ok && data?.ok === true) {
             applyState(data.state)
-            setPendingMode('')
             setFailed(false)
             setNeedNew(Array.isArray(data.needsNewSession) && data.needsNewSession.length > 0)
             setMessage(data.note ?? '已保存')
@@ -1475,63 +1698,197 @@ window.__ModuleLoader__.load({
       }
       const promptPicked = catalogById(promptPick)
       /**
-       * 下拉按分组渲染（语义判断 / 冷场与补回 / 记录与图片 / 工具权限）。
-       * 条目已经有 20 多条，平铺一列很难找；服务端没下发分组时退回平铺。
+       * 两级：第一层选功能模块（分组），第二层选该模块里的条目。两个都是下拉。
+       *
+       * 为什么不再平铺：37 条全量列表约 2000px，页面被拉得很长（2026-11-18 用户：
+       * 「这个界面布局太长了」）。
+       * 为什么第二层也是下拉：条目最多的一组 19 条，常显列表再短也占一屏；做成下拉后
+       * 整块只剩两行，打开时限高 264px 滚动（用户原话：「我就是要做成另一个下拉列表。
+       * 只不过高度固定用滚动条」）。层级只有这两层，不再往下拆组。
+       * 名字前面带 `*` 的是已经改过的条目；模块名前面带 `*` 说明这组里有改动。
        */
-      const promptOptions = () => {
-        if (promptGroups.length === 0) {
-          return promptCatalog.map((item) => h('option', { key: item.id, value: item.id }, item.label))
+      /**
+       * 条目的组内短名。label 形如 `模块 - 情形：作用`，依次剥掉两级前缀，
+       * 只留用户真正在找的那半句：
+       *   1. `模块` —— 第一层已经选过了，不必重复（`防冷场 - ...` → `主动发言：...`）；
+       *   2. `情形` —— 组名里已经有了（`防冷场 · 主动发言` 的尾巴），剥掉后剩 `语气定位，...`。
+       * 语义判断这类组名只有一个词（不含 ` · `），第 2 步跳过，`判 YES：...` 原样保留——
+       * 那半句本身有信息量，剥掉就看不出在判什么了。
+       */
+      const promptShortOf = (item, groupLabel) => {
+        let label = typeof item.label === 'string' ? item.label : ''
+        const dash = label.indexOf(' - ')
+        if (dash >= 0) label = label.slice(dash + 3)
+        const parts = String(groupLabel ?? '').split(' · ')
+        const situation = parts.length > 1 ? parts[parts.length - 1] : ''
+        if (situation !== '' && label.startsWith(`${situation}：`)) {
+          label = label.slice(situation.length + 1)
         }
-        const nodes = []
-        for (const group of promptGroups) {
-          const items = promptCatalog.filter((item) => item.group === group.id)
-          if (items.length === 0) continue
-          nodes.push(h('optgroup', { key: group.id, label: group.label },
-            ...items.map((item) => h('option', { key: item.id, value: item.id }, item.label))
-          ))
-        }
-        return nodes
+        return label
       }
+      const promptHasOverride = (item) =>
+        typeof promptOverrides[item.id] === 'string' && promptOverrides[item.id] !== ''
+      const promptGroupLabelOf = (id) => promptGroups.find((group) => group.id === id)?.label ?? ''
+      /** 没选过分组时默认停在第一组：二级下拉立刻有东西可选，不必先点一次。 */
+      const groupView = promptGroup !== '' ? promptGroup : (promptGroups[0]?.id ?? '')
+      const promptRows = groupView === ''
+        ? []
+        : promptCatalog
+          .filter((item) => item.group === groupView)
+          .map((item) => ({ item, text: promptShortOf(item, promptGroupLabelOf(groupView)) }))
+      /**
+       * 第一层下拉的选项。用宿主的 Menu 原语渲染（`@deepseek-ai/dsh-client-ui-primitives`
+       * 的 `Menu`，和「设置 → 语言」那个下拉同一个组件），样式随主题走，不自己画浮层。
+       * 触发器的长相照抄 locale 插件 `LanguageRow` 的 `.selector`（36px 胶囊 + chevron），
+       * 尺寸与颜色都来自宿主 token，见 CSS 里的 `.qs-selector`。
+       */
+      const promptGroupItems = promptGroups.flatMap((group) => {
+        const items = promptCatalog.filter((item) => item.group === group.id)
+        if (items.length === 0) return []
+        const changed = items.filter(promptHasOverride).length
+        return [{
+          id: group.id,
+          label: `${changed > 0 ? '* ' : ''}${group.label}（${items.length}）`,
+        }]
+      })
+      const promptGroupText = promptGroupItems.find((item) => item.id === groupView)?.label
+        ?? '选择功能模块'
+      /** 切组：选中的那条不在新组里就清空编辑区，免得「下拉没勾、下面却有内容」。 */
+      const pickGroup = (id) => {
+        setPromptGroup(id)
+        setGroupOpen(false)
+        setPickOpen(false)
+        const ids = promptCatalog.filter((item) => item.group === id).map((item) => item.id)
+        if (!ids.includes(promptPick)) {
+          setPromptPick('')
+          setPromptDraft('')
+        }
+      }
+      const promptGroupAnchor = h('button', {
+        type: 'button',
+        className: 'qs-selector',
+        'aria-haspopup': 'menu',
+        'aria-expanded': groupOpen,
+        onClick: () => {
+          setPickOpen(false)
+          setGroupOpen((value) => !value)
+        },
+      },
+        h('span', { className: 'qs-selector-text' }, promptGroupText),
+        Chevron())
+
+      /**
+       * 第二层下拉的选项：组内所有提示词，改过的名字前带 `*`。
+       * 用的是同一个宿主 Menu 原语（浮层、勾选、Esc / 点外部关闭都是它的），
+       * 只把 max-height 压到 264px 让它滚动，见上面那个 effect。
+       */
+      const promptItemChoices = promptRows.map((row) => ({
+        id: row.item.id,
+        label: `${promptHasOverride(row.item) ? '* ' : ''}${row.text}`,
+      }))
+      const promptPickText = promptItemChoices.find((choice) => choice.id === promptPick)?.label
+        ?? (promptPick === '' ? '选择提示词' : (promptPicked?.label ?? '选择提示词'))
+      const pickPrompt = (id) => {
+        setPromptPick(id)
+        setPickOpen(false)
+        setPromptDraft(promptCurrentOf(id))
+      }
+      const promptPickAnchor = h('button', {
+        type: 'button',
+        className: 'qs-selector',
+        'aria-haspopup': 'menu',
+        'aria-expanded': pickOpen,
+        onClick: () => {
+          setGroupOpen(false)
+          if (pickOpen) {
+            setPickOpen(false)
+            return
+          }
+          // 限高要在打开之前生效，否则 Menu 首次量高度拿到的是全高（见上面的注释）。
+          clampMenuMax()
+          setPickOpen(true)
+        },
+      },
+        h('span', { className: 'qs-selector-text' }, promptPickText),
+        Chevron())
+
       const promptSection = h(Collapse, {
         title: '提示词改写',
-        note: `已覆盖 ${covered.length} 项 · 点开配置`,
+        note: `已覆盖 ${covered.length} / ${promptCatalog.length} 项 · 点开配置`,
       },
         h('div', { className: 'qs-prompt-body' },
-          h('p', { className: 'qs-desc', style: { display: 'block', margin: '12px 0' } },
-            '选中一条后显示的是它**当前生效**的原文——设置页读的就是运行时真正发出去的那句，不是另存的一份副本。可直接改写；「恢复默认」回到内置原文。改完记得点底部「保存设置」。',
-            '这里只收整句文案；协议标记（YES/NO 输出、思考语言硬要求、图片占位符 `[图片×N]`）不在其中。',
-            '标了「谨慎」的句子在挡具体事故（防注入、占位符发进群、图片判定的档位），改之前先看清它原本在挡什么。'),
-          h('div', { className: 'qs-guide' },
-            h('div', { className: 'qs-guide-row' },
-              h('span', { className: 'qs-guide-key' }, '群聊 / 私聊提示词'),
-              h('span', { className: 'qs-guide-val' },
-                '「群聊额外 system prompt」和「私聊额外 system prompt」需前往官方插件设置：设置 → QQ 机器人绑定 → 个性化提示词。以下这些条目是套件自己的判断与上下文提示词。')),
-            h('div', { className: 'qs-guide-row' },
-              h('span', { className: 'qs-guide-key' }, '助手性格（人设）'),
-              h('span', { className: 'qs-guide-val' },
-                'Agent人设需要使用 dsh 的「创造模式」创建 Agent 预设，并在官方插件设置页面中填入。本插件无法修改人设。'))),
-          ...covered.map((item) => h('div', { className: 'qs-prompt-item', key: item.id },
-            h('span', { className: 'qs-prompt-label' }, item.label),
-            h('span', { className: 'qs-prompt-text' }, promptOverrides[item.id]),
-            h(ActionButton, {
-              variant: 'outline', size: 'sm',
-              onClick: () => promptResetOne(item.id),
-            }, '恢复默认')
-          )),
-          h('div', { className: 'qs-prompt-editor' },
-            h('select', {
-              className: 'qs-input',
-              value: promptPick,
-              'aria-label': '选择要改写的提示词',
-              onChange: (event) => {
-                const id = event.target.value
-                setPromptPick(id)
-                setPromptDraft(id === '' ? '' : promptCurrentOf(id))
+          h('p', { className: 'qs-desc', style: { display: 'block', margin: '12px 0 10px' } },
+            '两个下拉：先选功能模块，再选该模块里的提示词（条目多时下拉里滚动看）；名字前面带 `*` 的是已经改过的（模块名带 `*` 说明这组里有改动）。选中后下面是当前生效的文案，改完「暂存这一条」→ 底部「保存设置」。标「谨慎」的句子在挡具体事故，改前先看清它原本在挡什么。'),
+          h('details', { className: 'qs-guide-fold' },
+            h('summary', null, '群聊提示词、人设不在这里改 —— 去哪改？'),
+            h('div', { className: 'qs-guide' },
+              h('div', { className: 'qs-guide-row' },
+                h('span', { className: 'qs-guide-key' }, '群聊 / 私聊提示词'),
+                h('span', { className: 'qs-guide-val' },
+                  '「群聊额外 system prompt」和「私聊额外 system prompt」需前往官方插件设置：设置 → QQ 机器人绑定 → 个性化提示词。以下这些条目是套件自己的判断与上下文提示词。')),
+              h('div', { className: 'qs-guide-row' },
+                h('span', { className: 'qs-guide-key' }, '助手性格（人设）'),
+                h('span', { className: 'qs-guide-val' },
+                  'Agent人设需要使用 dsh 的「创造模式」创建 Agent 预设，并在官方插件设置页面中填入。本插件无法修改人设。')))),
+          h('div', { className: 'qs-prompt-filters' },
+            h('span', { className: 'qs-prompt-filter-name' }, '功能模块'),
+            hasPrimitive('Menu')
+              ? h(ui.Menu, {
+                open: groupOpen,
+                anchor: promptGroupAnchor,
+                items: promptGroupItems,
+                selectedId: groupView,
+                onSelect: pickGroup,
+                onClose: () => setGroupOpen(false),
+                align: 'start',
+                portal: true,
+              })
+              // 兜底：老版本宿主没有 Menu 原语时退回原生下拉，至少还能用。
+              : h('select', {
+                className: 'qs-input',
+                value: groupView,
+                'aria-label': '选择提示词所属的功能模块',
+                onChange: (event) => pickGroup(event.target.value),
+              }, ...promptGroupItems.map((item) => h('option', { key: item.id, value: item.id }, item.label)))),
+          // 第二层：组内条目，同样是宿主的 Menu 下拉（与第一层同款胶囊触发器），
+          // 只是打开后限高 264px，超出在浮层里滚动——19 条也不会拉满一屏。
+          h('div', { className: 'qs-prompt-filters' },
+            h('span', { className: 'qs-prompt-filter-name' }, '提示词'),
+            hasPrimitive('Menu')
+              ? h(ui.Menu, {
+                open: pickOpen,
+                anchor: promptPickAnchor,
+                items: promptItemChoices,
+                selectedId: promptPick,
+                onSelect: pickPrompt,
+                onClose: () => setPickOpen(false),
+                align: 'start',
+                portal: true,
+              })
+              : h('select', {
+                className: 'qs-input',
+                value: promptPick,
+                'aria-label': '选择要改写的提示词',
+                onChange: (event) => {
+                  if (event.target.value !== '') pickPrompt(event.target.value)
+                },
               },
-            },
-              h('option', { value: '' }, '选择要改写的提示词…'),
-              ...promptOptions()
-            ),
+                h('option', { value: '' }, '选择提示词'),
+                ...promptItemChoices.map((choice) => h('option', { key: choice.id, value: choice.id }, choice.label)))),
+          h('div', { className: 'qs-prompt-editor' },
+            h('div', { className: 'qs-prompt-editor-head' },
+              h('span', { className: 'qs-prompt-editor-name' },
+                promptPicked ? promptPicked.label : '还没选条目'),
+              ...(promptPicked
+                ? [h('span', {
+                  className: promptHasOverride(promptPicked)
+                    ? 'qs-prompt-state qs-prompt-changed'
+                    : 'qs-prompt-state',
+                }, promptHasOverride(promptPicked) ? '* 已覆盖' : '默认')]
+                : []),
+              ...(promptPicked?.caution === true
+                ? [h('span', { className: 'qs-prompt-state' }, '谨慎')]
+                : [])),
             h('textarea', {
               className: 'qs-textarea',
               value: promptDraft,
@@ -1574,7 +1931,16 @@ window.__ModuleLoader__.load({
                 : []),
               h('span', { className: 'qs-desc' }, '暂存后别忘了点底部「保存设置」')
             )
-          )
+          ),
+          h('details', { className: 'qs-prompt-locked' },
+            h('summary', null, '这几句改不了（改一个字符就破协议）'),
+            h('ul', null,
+              h('li', null, '[群聊记录（最近 N 条，旧 → 新；✓ = 你已经回应过）] —— 带条数，每次都不一样；'),
+              h('li', null, '[昵称 (openid)] 正文前缀 —— 看门狗靠它配对、工具权限靠它认群聊会话；'),
+              h('li', null, 'Image: <路径> 行前缀 —— 图片保护的引用识别只认这个写法；'),
+              h('li', null, '[图片×N]、[图片×N（已过滤，看不到内容）] —— 判词规则和回归测试都按它匹配；'),
+              h('li', null, '（群里已经安静了 N 分钟…） —— 带分钟数和上一条原文；'),
+              h('li', null, '【判断对象】这类小节标题、只输出一个词：YES 或 NO —— 输出协议，改了模型就不按格式答。')))
         )
       )
 
@@ -1593,12 +1959,13 @@ window.__ModuleLoader__.load({
           label: '设置分区',
         }),
 
-        // 四个页签的内容都挂在这个 tabpanel 里：SegmentedTabs 会带 aria-controls，
-        // 得有个对应的可读区域，否则无障碍引用是悬空的。
+        // 四个页签的内容都挂在这个 tabpanel 里：SegmentedTabs 用 item.panelId 生成
+        // aria-controls，用 item.id 当页签按钮的 id，两边在这里对上，引用就不悬空。
         h('div', {
           className: 'qs-panel',
+          id: 'qs-panel',
           role: 'tabpanel',
-          'aria-label': TABS.find((item) => item.value === view)?.label ?? '',
+          'aria-labelledby': `qs-tab-${view}`,
         },
 
         // ══════════════════════════════════════════════════════════════
@@ -1618,19 +1985,18 @@ window.__ModuleLoader__.load({
             + '群聊历史里它自己发言的标记，都用这个名字。留空 = 只靠 @、引用和下面的唤醒词。',
           children: h('span', { style: { display: 'block' } },
             h('span', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-              h('input', {
+              h(TextInput, {
                 id: 'qs-bot-name',
-                className: 'qs-input',
-                type: 'text',
+                wrapClass: 'qs-grow',
                 value: botName,
                 placeholder: '例如：小助手',
                 maxLength: 64,
-                style: { width: 'auto', flexGrow: 1, minWidth: 0 },
-                onChange: (event) => setBotName(event.target.value),
+                ariaLabel: '机器人名字',
+                onChange: setBotName,
               }),
-              selfActive ? h('button', {
-                type: 'button',
-                className: 'qs-mini',
+              selfActive ? h(ActionButton, {
+                variant: 'outline',
+                size: 'sm',
                 disabled: botNameFetchBusy,
                 onClick: fetchBotName,
               }, botNameFetchBusy ? '获取中…' : '自动获取') : null,
@@ -1751,14 +2117,14 @@ window.__ModuleLoader__.load({
           stacked: true,
           title: '超时提示文案',
           desc: '可以用 {seconds} 占位，会换成实际阈值；留空就用默认文案。',
-          children: h('input', {
+          children: h(TextInput, {
             id: 'qs-watch-message',
-            className: 'qs-input',
-            type: 'text',
+            wrapClass: 'qs-inputbox',
             value: watchMessage,
             spellCheck: false,
+            ariaLabel: '超时提示文案',
             placeholder: '⏱ 这条想太久了（超过 {seconds} 秒），先中断。拆小一点再问我一次？',
-            onChange: (event) => setWatchMessage(event.target.value),
+            onChange: setWatchMessage,
           }),
         }),
 
@@ -1888,22 +2254,22 @@ window.__ModuleLoader__.load({
                 key: 'bar',
                 style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px', flexWrap: 'wrap' },
               },
-                h('button', {
-                  type: 'button',
-                  className: 'qs-mini',
+                h(ActionButton, {
+                  variant: 'outline',
+                  size: 'sm',
                   disabled: idleRefreshBusy,
                   onClick: refreshIdle,
                 }, idleRefreshBusy ? '刷新中…' : '刷新'),
                 // 立即回复不是「强制它说话」：触发条件和自动冷场完全一样，
                 // 只是把「等够 N 分钟」换成「现在」。说不说、说什么仍归 agent 自己定。
-                h('button', {
-                  type: 'button',
-                  className: 'qs-mini',
+                h(ActionButton, {
+                  variant: 'outline',
+                  size: 'sm',
                   disabled: idleFireBusy || idlePicked === null,
                   onClick: fireIdleNow,
                   title: '不等阈值和冷却，现在就把这个群最后一条消息按冷场链路交给 agent',
                 }, idleFireBusy ? '触发中…' : '立即回复'),
-                idleGroups.length > 1 ? h(Select, {
+                idleGroups.length > 1 ? h(MenuSelect, {
                   id: 'qs-idle-group',
                   value: idleGroupPick,
                   options: idleGroups.map((item, index) => ({
@@ -1964,7 +2330,7 @@ window.__ModuleLoader__.load({
             : imageMode === 'placeholder'
               ? '摘掉图片，正文留 [图片×N（已过滤，看不到内容）] 占位符；agent 看不到图，但知道来过图。'
               : '插件不碰图片：官方链路照常下载，正文里带本地路径，agent 用 read_image 自己看。',
-          control: h(Select, {
+          control: h(MenuSelect, {
             id: 'qs-image-mode',
             value: imageMode,
             options: IMAGE_MODES,
@@ -2100,7 +2466,7 @@ window.__ModuleLoader__.load({
             '只影响正常回复。报错兜底（SDK 的 errorHandler）本来就是纯文本，不受这里影响。',
           ].join('\n'),
           desc: '自动档只在正文明确有结构时才发 markdown，避免旧客户端整条看不见。',
-          control: h(Select, {
+          control: h(MenuSelect, {
             id: 'qs-reply-format',
             value: replyFormat,
             options: REPLY_FORMAT_OPTIONS,
@@ -2139,7 +2505,7 @@ window.__ModuleLoader__.load({
                 : ['跟随默认模型：', h('span', { className: 'qs-mono' }, state.model ?? '')])
             : '当前没有可用的模型；语义判断会静默不回复。',
           control: catalog.length > 0
-            ? h(Select, {
+            ? h(MenuSelect, {
                 id: 'qs-semantic-model',
                 value: showManual ? MODEL_MANUAL : modelPick,
                 options: [
@@ -2173,13 +2539,14 @@ window.__ModuleLoader__.load({
             catalogError !== '' ? `读不到模型列表：${catalogError}` : '',
             modelUnlisted ? '这个模型不在当前可用的列表里，调用会失败（群里会静默不回复）；确认 provider 和模型 id 没写错。' : '',
           ],
-          children: h('input', {
+          children: h(TextInput, {
             id: 'qs-semantic-model-ref',
-            className: 'qs-input',
+            wrapClass: 'qs-inputbox',
             value: modelText,
             spellCheck: false,
+            ariaLabel: '模型标识',
             placeholder: 'deepseek-account/deepseek-flash',
-            onChange: (event) => setModelText(event.target.value),
+            onChange: setModelText,
           }),
         }) : null,
 
@@ -2190,7 +2557,7 @@ window.__ModuleLoader__.load({
           desc: effort === 'off'
             ? '模型强制思考（GLM-5.3、MiniMax M2.x 等）时会自动退回「跟随默认」，并抬高预算重试一次。'
             : '思考内容也算进 max-token；正文被截断会自动加长重试一次，日志里能看到实际档位。',
-          control: h(Select, {
+          control: h(MenuSelect, {
             id: 'qs-effort',
             value: effort,
             options: EFFORTS,
@@ -2373,15 +2740,16 @@ window.__ModuleLoader__.load({
                     : null,
                   h('div', { className: 'qs-rowtext' },
                     h('span', { className: 'qs-title' }, '思考过程'),
-                    h('pre', { className: 'qs-reasoning' },
-                      replayResult.reasoning || '（这次没有返回思考内容：模型没输出 reasoning，或该档位对它相当于关闭思考）'
-                    )
+                    h(CodeText, {
+                      code: replayResult.reasoning
+                        || '（这次没有返回思考内容：模型没输出 reasoning，或该档位对它相当于关闭思考）',
+                    })
                   ),
                   h('details', { className: 'qs-details' },
                     h('summary', null, '看这次提交给模型的 system + 上下文'),
-                    h('pre', { className: 'qs-reasoning' },
-                      `【system】\n${replayResult.system}\n\n【prompt】\n${replayResult.prompt}`
-                    )
+                    h(CodeText, {
+                      code: `【system】\n${replayResult.system}\n\n【prompt】\n${replayResult.prompt}`,
+                    })
                   )
                 )
           ),
@@ -2475,10 +2843,10 @@ window.__ModuleLoader__.load({
                     item.bot === true
                       ? null
                       : [
-                          h('button', {
-                            type: 'button',
+                          h(ActionButton, {
                             key: 'replay',
-                            className: 'qs-mini',
+                            variant: 'outline',
+                            size: 'sm',
                             title: replayById
                               ? '按这一条的输入重放一次（档位跟上面的选择走），保留思考；不写日志、不影响判定。'
                               : '后端还是旧版本，重载插件后这里才能用。',
@@ -2486,12 +2854,9 @@ window.__ModuleLoader__.load({
                             onClick: () => replay(item.id),
                           }, replayBusy && replayRow === item.id ? '…' : '重放'),
                           // 「该回」：该回却没回（漏判）。只在没回过的行出现，再点一次取消。
-                          showReply ? h('button', {
-                            type: 'button',
+                          showReply ? h(PressedPill, {
                             key: 'mark-reply',
-                            className: 'qs-mini',
-                            'data-on': item.markedLabel === 'should-reply',
-                            'aria-pressed': item.markedLabel === 'should-reply',
+                            active: item.markedLabel === 'should-reply',
                             disabled: markBusy === item.id,
                             title: answered
                               ? '这条还留着旧版本的「该回」标记；它已经回过，取消掉就行。'
@@ -2503,12 +2868,9 @@ window.__ModuleLoader__.load({
                             ),
                           }, markBusy === item.id ? '…' : '该回') : null,
                           // 「不回」：回了但其实不该回（误判放行）。只在回过的行出现。
-                          showSilent ? h('button', {
-                            type: 'button',
+                          showSilent ? h(PressedPill, {
                             key: 'mark-silent',
-                            className: 'qs-mini',
-                            'data-on': item.markedLabel === 'should-not-reply',
-                            'aria-pressed': item.markedLabel === 'should-not-reply',
+                            active: item.markedLabel === 'should-not-reply',
                             disabled: markBusy === item.id,
                             title: '不该回却回了：存成反例样本（含当时的 system + prompt）。再点一次取消。',
                             onClick: () => markMiss(
@@ -2583,14 +2945,14 @@ window.__ModuleLoader__.load({
               ? `机器人当前实际在「${guard.observedWorkspace}」跑；这个框里是配置值，改完要发 /new 开个新会话才会搬过去。`
               : '这里显示的是官方插件配置里的目录——机器人这个进程还没建立过会话，所以还没有「实际在跑」的目录可对比。')
             + '已有会话不会搬过去——发 /new 重开一个，新会话才建在新目录。',
-          children: h('input', {
+          children: h(TextInput, {
             id: 'qs-workspace',
-            className: 'qs-input',
-            type: 'text',
+            wrapClass: 'qs-inputbox',
             value: workspace,
             spellCheck: false,
+            ariaLabel: '机器人工作区',
             placeholder: state.guard?.defaultWorkspace ?? '',
-            onChange: (event) => setWorkspace(event.target.value),
+            onChange: setWorkspace,
           }),
         }),
         h(Row, {
@@ -2677,9 +3039,9 @@ window.__ModuleLoader__.load({
               key: 'bar',
               style: { display: 'flex', alignItems: 'center', gap: '10px' },
             },
-              h('button', {
-                type: 'button',
-                className: 'qs-mini',
+              h(ActionButton, {
+                variant: 'outline',
+                size: 'sm',
                 disabled: healthBusy,
                 onClick: refreshHealth,
               }, healthBusy ? '刷新中…' : '刷新'),

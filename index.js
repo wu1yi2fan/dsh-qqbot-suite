@@ -697,12 +697,10 @@ export function buildJudgeSystem(suite, config, options = {}) {
     `人类给它的称呼/唤醒词：${names}。`,
     '',
     '【思考语言：硬要求】',
-    '你的推理（thinking）必须全程使用简体中文——即使群里说的是英文、即使最终答案要写 YES/NO。',
-    '不要用英文打草稿，也不要先用英文想再翻译过来；消息里出现英文单词、链接、代码也照样用中文推理。',
-    '按这三步用中文想（这三步只写在思考里，不要写进最终回答）：第一，最后一条是谁在跟谁说话；第二，有没有在叫它、问它、接它的话；第三，结论是 YES 还是 NO。',
-    ...strict
-      ? ['注意：上一次的推理用了英文，违反了上面的要求。这一次推理必须整段是简体中文，一个英文句子都不要写。']
-      : [],
+    T['judge.think.lang'],
+    T['judge.think.ban'],
+    T['judge.think.steps'],
+    ...(strict ? [T['judge.think.retry']] : []),
     '',
     '【判断对象】',
     T['judge.objective'],
@@ -817,7 +815,7 @@ export function gapText(ms) {
  * 表现为「很久以前问过一句，现在群里随便说点什么它都回」。间隔超过
  * `semantic.staleMinutes` 时额外标一句，判定规则里也按这个阈值分档（见 `buildJudgeSystem`）。
  */
-export function buildJudgePrompt(input = {}) {
+export function buildJudgePrompt(input = {}, copy = null) {
   const history = Array.isArray(input.history) ? input.history : []
   const botTexts = Array.isArray(input.botTexts) ? input.botTexts : []
   const maxHistory = Number.isFinite(input.maxHistory) ? Math.max(1, Math.floor(input.maxHistory)) : 12
@@ -841,7 +839,7 @@ export function buildJudgePrompt(input = {}) {
   const picked = history.length > 0 ? history.slice(-maxHistory) : []
   let lastAt = 0
   if (picked.length > 0) {
-    lines.push('【群聊最近消息（旧 → 新；方括号里是发送时间）】')
+    lines.push(T['judge.block.history'])
     for (const entry of picked) {
       const base = truncate(entry?.senderName ?? entry?.name ?? entry?.senderId ?? '某人', 32)
       // 机器人自己的发言要标出来：判定「这句是不是在接它的话」时，哪句是它说的区别很大。
@@ -856,8 +854,9 @@ export function buildJudgePrompt(input = {}) {
   } else {
     // 没有群聊记录时明说一句：不然下面「机器人说过的话」容易被当成整段上下文，
     // 事后翻样本也看不出「这次上下文是残的」。
-    lines.push('【群聊最近消息（旧 → 新）】')
-    lines.push('（这次没拿到群聊记录）')
+    // 抬头与有记录时同一句（`judge.block.history`），免得同一处抬头有两种措辞、只能改一半。
+    lines.push(T['judge.block.history'])
+    lines.push(T['judge.block.empty'])
     lines.push('')
   }
   // 机器人自己的发言本来就在群聊记录里（用它的名字当发信人），再单列一遍等于同一句话
@@ -870,7 +869,7 @@ export function buildJudgePrompt(input = {}) {
     .filter((text) => !shownInHistory.has(judgeKey(text)))
   if (extraBotTexts.length > 0) {
     // 这几句没有时间（来源是 `recentTexts()` 的纯文本），说明一句，免得被当成「刚刚说的」。
-    lines.push('【机器人最近在群里说过】（时间见上面的群聊记录，这里不重复）')
+    lines.push(T['judge.block.bot'])
     for (const text of extraBotTexts) lines.push(`[机器人] ${truncate(text, 300)}`)
     lines.push('')
   }
@@ -883,14 +882,17 @@ export function buildJudgePrompt(input = {}) {
   const currentAt = entryAtOf({ at: input.at })
   lines.push(lineOf(
     sender,
-    currentText === '' ? '（空消息 / 只有附件）' : currentText,
+    currentText === '' ? T['judge.block.blank'] : currentText,
     currentAt,
     currentAt > 0 && lastAt > 0 ? currentAt - lastAt : 0,
   ))
 
   const context = lines.join('\n')
   // 超长从**头部**裁：越靠后的越是判断依据（最近几句 + 当前这句）。
-  return context.length > maxChars ? context.slice(context.length - maxChars) : context
+  const clipped = context.length > maxChars ? context.slice(context.length - maxChars) : context
+  // 覆盖放在裁剪之后：这里全是用户可改的整句，改动只影响措辞，不影响「裁哪儿」。
+  // 2026-11-18 之前这条路没接：判断输入的块抬头/占位句登记了也永远不会生效。
+  return typeof copy === 'function' ? copy(clipped) : clipped
 }
 
 /**
@@ -948,7 +950,7 @@ export function renderJudgeInput(suite, config, record) {
       maxHistory: config?.semantic?.maxHistory,
       maxChars: config?.semantic?.maxChars,
       staleMinutes: config?.semantic?.staleMinutes,
-    }),
+    }, typeof suite?.copy === 'function' ? suite.copy : null),
     promptSource: 'current',
   }
 }
@@ -1007,7 +1009,7 @@ async function judgeWithModel(ctx, suite, messageCtx) {
     maxHistory: semantic.maxHistory,
     maxChars: semantic.maxChars,
     staleMinutes: semantic.staleMinutes,
-  })
+  }, typeof suite?.copy === 'function' ? suite.copy : null)
   let system = buildJudgeSystem(suite, config)
 
   const controller = new AbortController()

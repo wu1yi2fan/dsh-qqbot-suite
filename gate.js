@@ -18,6 +18,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_CONFIG, IMAGE_MODES, REPLY_FORMATS, dshHomeOf } from './config.js'
+import { PROMPT_TEXT as T } from './prompts.js'
 import { HistoryRing, botEntry, entryFromMessage, toSdkEntries } from './history.js'
 import {
   imageLabel,
@@ -555,10 +556,13 @@ function applyRecallBlock(target, ctx) {
  * 看门狗按正文子串配对，前缀不能动；历史环只该记用户真说过的话。
  * 也只有 emit 层能改——`ctx.message.content` 才是真正交给 agent 的那份正文。
  */
-function applyDroppedQuotes(msg) {
+function applyDroppedQuotes(target, msg) {
   if (msg === null || typeof msg !== 'object') return
-  const block = typeof msg.suiteDroppedQuotes === 'string' ? msg.suiteDroppedQuotes.trim() : ''
-  if (block === '') return
+  const raw = typeof msg.suiteDroppedQuotes === 'string' ? msg.suiteDroppedQuotes.trim() : ''
+  if (raw === '') return
+  // 标题与尾注同样在设置页「提示词改写」里（`quotes.title` / `quotes.hint`），
+  // 覆盖必须在这里做：块是在 `composeMergeBatch()` 里拼的，那层拿不到 suite。
+  const block = typeof target?.suite?.copy === 'function' ? target.suite.copy(raw) : raw
   const content = typeof msg.content === 'string' ? msg.content : ''
   if (content.includes(block)) return
   msg.content = content.trim() === '' ? block : `${content.trimEnd()}\n\n${block}`
@@ -795,8 +799,8 @@ function shouldBypassMerge(target, message) {
  * 那是替 agent 提前下的结论，它看到这句就不去 `read_image` 了，直接当文件不存在
  * （2026-11-10 用户明确要求拿掉）。真查不到时它自己会说读不到，不需要预设前提。
  */
-const DROPPED_QUOTES_TITLE = '[同一批里的其他引用]'
-const DROPPED_QUOTES_HINT = '[这些是同一批并进来的更早几句各自引用的内容，只作上下文。]'
+const DROPPED_QUOTES_TITLE = T['quotes.title']
+const DROPPED_QUOTES_HINT = T['quotes.hint']
 
 /** 正则字面量转义（文件名里可能有 `{`、`(`、`.` 这些）。 */
 function escapeRegExp(value) {
@@ -2374,7 +2378,7 @@ function patchClass(QQBot, logger) {
         }
         try {
           // 同一批里被让位的其他引用：协议层一条消息只挂一个引用，剩下的当普通文字补。
-          applyDroppedQuotes(ctx?.message)
+          applyDroppedQuotes(current, ctx?.message)
         } catch {
           // 补不上不影响这条消息本身
         }

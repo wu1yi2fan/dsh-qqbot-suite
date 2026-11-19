@@ -52,7 +52,7 @@ const GROUP_DENY_REASON = T['guard.deny']
  * （包括私聊）——那不是这个需求要的东西。
  */
 const QQ_FS_DENIED_TOOLS = new Set(['read', 'write', 'edit'])
-const QQ_FS_DENY_REASON = '这里只聊天，不读写文件。'
+const QQ_FS_DENY_REASON = T['guard.deny.fs']
 /** 所有 QQ 会话（群 + 私聊）的 agent。 */
 const QQ_AGENTS_KEY = Symbol.for('dsh.qqbotSuiteQqAgents')
 

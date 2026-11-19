@@ -304,9 +304,9 @@ export function recallBlockFor(file, options = {}) {
 }
 
 /** 补回正文里的标题：只说「这条消息里的」，不说「历史」，免得模型以为是更早的图。 */
-export const MESSAGE_IMAGE_TITLE = '[这条消息里的图片]'
+export const MESSAGE_IMAGE_TITLE = T['recall.message.title']
 /** 多图时的块尾提示：不写这句，模型容易把每张都 read_image 一遍。 */
-export const MESSAGE_IMAGE_HINT = '[要看哪张就 read_image，不必每张都读。]'
+export const MESSAGE_IMAGE_HINT = T['recall.message.hint.many']
 /**
  * 单图时的块尾提示（2026-11-10 加）。
  *
@@ -315,7 +315,7 @@ export const MESSAGE_IMAGE_HINT = '[要看哪张就 read_image，不必每张都
  * 然后在群里回两个字「不接」——同一个坑踩了三次（11-09 11:45 / 12:31 / 11-10 11:56）。
  * 单图没有「哪张」可选，提示语必须写成「先看再说」。
  */
-export const MESSAGE_IMAGE_HINT_ONE = '[这条消息没有别的文字，内容就是这张图：先 read_image 看清楚，再决定接不接。]'
+export const MESSAGE_IMAGE_HINT_ONE = T['recall.message.hint.one']
 
 /**
  * 某**一条**消息自己的图片路径块（空字符串 = 没有可给的行）。
