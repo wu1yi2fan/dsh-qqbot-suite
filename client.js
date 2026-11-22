@@ -2050,12 +2050,12 @@ window.__ModuleLoader__.load({
             ))
           ),
           h('p', { className: 'qs-note' },
-            '私聊永远回复；@、引用机器人和斜杠命令在三种模式下都放行。'
+            '私聊不受唤醒方式限制'
           )
         ),
 
         // ── 连发合并 ──
-        h(GroupTitle, { title: '连发合并' }),
+        h(GroupTitle, { title: '消息合并' }),
         h(Row, {
           title: '合并多条消息',
           hint: '将短时间内同一人发送到多条消息合并成一条交给Agent。\n开启后同一人发送到多条消息，间隔都在窗口时间内则会自动合并成一条。中途有人插嘴也不影响合并。如果@它，或者使用唤醒词、引用回复Agent，则会将已经合并的消息全部发送给Agent。最多合并五条消息。\n该功能会影响Agent回复速度。哪怕只发了一句话，Agent也会先等待窗口时间结束才开始回复。',
@@ -2070,18 +2070,8 @@ window.__ModuleLoader__.load({
 
         mergeOn ? h(Row, {
           title: '合并消息窗口时间',
-          hint: [
-            '同一人间隔X秒之内发送的消息将自动合并为一条。',
-            '',
-            '· 1–2 秒：几乎感觉不到延迟，但「想一下再补一句」可能合不上；',
-            '· 10 秒（默认）：打完一句想一下再补一句、分两三段发的都能合上；',
-            '· 30 秒以上：只适合「一句话拆成十条慢慢发」的场景，群里会长时间没反应；',
-            '· 最长 600 秒（10 分钟）。',
-            '',
-            '只对「没点名」的消息生效（@、引用、叫名字、斜杠命令照旧立刻处理）。',
-            '排队时每批依次计时，最坏情况是等前面几批的窗口之和。',
-          ].join('\n'),
-          desc: '同一人窗口时间内发送的消息会自动合并。其他人的消息排队等待处理。',
+          hint: '设置合并消息的消息间隔事件。间隔小于窗口时间的消息会被自动合并为一条。\n只对没有直接点名Agent的消息生效。@、引用、消息中带唤醒词的消息将会立即发送给Agent。',
+          desc: '设置合并消息的窗口时间。同一人发送的两条消息小于窗口时间则会合并。',
           control: h(NumberField, {
             id: 'qs-merge-seconds',
             value: mergeSeconds,
@@ -2097,12 +2087,12 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '超时中断' }),
         h(Row, {
           title: '超时中断',
-          desc: '只对群聊生效。中断会连同这个群里排队等着的消息一起取消，会话历史保留。',
+          desc: '仅群聊生效。一条消息如果Agent处理时间过久会自动终端。避免有坏人让Agent干算圆周率之类极长且无意义的事情。',
           control: h(Toggle, { checked: watchEnabled, onChange: setWatchEnabled, label: '超时中断' }),
         }),
         h(Row, {
           title: '超时阈值',
-          desc: '保存后对新的群消息生效；正在跑的那轮不受影响。',
+          desc: '保存后从下一条收到的群消息生效；不影响正在处理的消息。',
           control: h(NumberField, {
             id: 'qs-watch-seconds',
             value: watchSeconds,
@@ -2322,14 +2312,14 @@ window.__ModuleLoader__.load({
         view === 'contents' ? h(react.Fragment, null,
 
         // ── 群聊图片 ──
-        h(GroupTitle, { title: '群聊图片' }),
+        h(GroupTitle, { title: '群聊图片管理' }),
         h(Row, {
-          title: '群聊图片',
+          title: '图片识别模式',
           desc: imageMode === 'ignore'
-            ? '带图片的消息整条不收：agent 完全看不到图片，纯图消息也不回复；只有文字的消息照常处理。'
+            ? '不接收图片消息，Agent也不知道有人发送了图片。如果是一条文字+图片的消息，Agent会看到文字+占位符。'
             : imageMode === 'placeholder'
-              ? '摘掉图片，正文留 [图片×N（已过滤，看不到内容）] 占位符；agent 看不到图，但知道来过图。'
-              : '插件不碰图片：官方链路照常下载，正文里带本地路径，agent 用 read_image 自己看。',
+              ? '消息正文只保留 [图片×N（已过滤，看不到内容）] 的占位符，Agent 只知道前面发了图片，但看不到图。'
+              : '接收到图片后，将图片路径加入消息中，让 Agent 自己查看。',
           control: h(MenuSelect, {
             id: 'qs-image-mode',
             value: imageMode,
@@ -2341,7 +2331,7 @@ window.__ModuleLoader__.load({
 
         // 只在「交给 agent 自己读图」时有意义：另外两种模式图片根本不下载，没有路径可召回。
         imageMode === 'agent' ? h(Row, {
-          title: '分批间隔',
+          title: '图片消息分批',
           desc: '相邻两张图片的发送间隔超过这个值，就算两批。被拦下的图也照样记；之后有人让你看「刚才那张」，按批把路径补给你。',
           control: h(NumberField, {
             id: 'qs-recall-gap',
@@ -2354,8 +2344,8 @@ window.__ModuleLoader__.load({
           }),
         }) : null,
         imageMode === 'agent' ? h(Row, {
-          title: '单轮最多给几张',
-          desc: '一次最多把几张历史图片的路径交给 agent（从最新一批往前取）。给多了会诱导它每张都读一遍，白花 token。',
+          title: '消息内历史图片数量限制',
+          desc: '一次最多把几张历史图片的本地路径交给 Agent（从最新一批往前取）。',
           control: h(NumberField, {
             id: 'qs-recall-max',
             value: recallMax,
@@ -2368,16 +2358,11 @@ window.__ModuleLoader__.load({
         }) : null,
 
         // ── 媒体缓存（跟着图片走：文件留多久直接决定历史图片能召回几张） ──
-        h(GroupTitle, { title: '媒体缓存' }),
+        h(GroupTitle, { title: '本地缓存管理' }),
         h(Row, {
-          title: '最多保留文件数',
-          hint: [
-            '保存后立即清一次，之后每分钟检查。只删更旧的文件，刚下载 5 分钟内的不动，',
-            '避免 agent 正在看图时被清掉。机器人自己的头像不计数也不删。',
-            '',
-            '这个数同时决定「历史图片最多能召回几张」——至少 1，没有「不限」。',
-          ].join('\n'),
-          desc: '按数量兜底：超过这个数就从更旧的开始删。',
+          title: '缓存文件数',
+          hint: '保存后将按照设置立即清理一次，之后插件每分钟检查一次数量。从最早接收的文件开始清理。\n下载时间 5 分钟之内的不动，避免 Agent 正在看图时被清掉。机器人自己的头像不计数也不删。\n\n这个数同时决定「历史图片最多能召回几张」。',
+          desc: '官方插件每天清理一次图片缓存。加入数量限制避免接收大量图片。',
           control: h(NumberField, {
             id: 'qs-media-max',
             value: maxFiles,
@@ -2390,9 +2375,9 @@ window.__ModuleLoader__.load({
         }),
         h('div', { className: 'qs-row' },
           h('div', { className: 'qs-rowtext' },
-            h('span', { className: 'qs-title' }, '当前缓存'),
+            h('span', { className: 'qs-title' }, '当前缓存大小'),
             h('span', { className: 'qs-desc' },
-              `${state.media?.files ?? 0} 个`
+              `${state.media?.files ?? 0} 个文件`
               + (typeof state.media?.bytes === 'number' && state.media.bytes > 0
                 ? `，约 ${(state.media.bytes / 1024 / 1024).toFixed(1)} MB`
                 : ''),
@@ -2404,11 +2389,11 @@ window.__ModuleLoader__.load({
 
         // ── 群聊上下文 ──
         h(GroupTitle, {
-          title: '群聊上下文',
-          hint: '喂给 agent 的最近群消息。只影响它接话时看到什么，不影响语义判断用的记录。',
+          title: '群聊上下文管理',
+          hint: '在消息中插入群聊历史记录，帮助 Agent 更好的理解上下文。',
         }),
         h(Row, {
-          title: '最多带多少条',
+          title: '历史消息条数',
           desc: '0 = 不注入（回到官方行为）。',
           control: h(NumberField, {
             id: 'qs-hist-window',
@@ -2421,8 +2406,8 @@ window.__ModuleLoader__.load({
           }),
         }),
         h(Row, {
-          title: '最多带多少字',
-          desc: '超了从更旧的丢，越新越优先。',
+          title: '历史消息字数限制',
+          desc: '超出字数限制后，会减少插入的历史消息。只保留最近几条。',
           control: h(NumberField, {
             id: 'qs-hist-chars',
             value: histChars,
@@ -2434,18 +2419,18 @@ window.__ModuleLoader__.load({
           }),
         }),
         h(Row, {
-          title: '落盘保存',
-          desc: '关掉的话，插件一重载、进程一重启，攒下的群消息就没了（内存里每群最多留 200 条）。',
-          control: h(Toggle, { checked: histPersist, onChange: setHistPersist, label: '落盘保存' }),
+          title: '保存群聊消息',
+          desc: '官方插件将群聊消息保存在内存内。重启dsh后消息消失。开启后插件将历史记录保存在本地，避免重启后无法读取历史消息。',
+          control: h(Toggle, { checked: histPersist, onChange: setHistPersist, label: '保存群聊消息' }),
         }),
         h(Row, {
-          title: '标出已经回应过的',
-          desc: '在记录块里给已经交给它的那几条打 ✓，省得它把旧话说第二遍。',
-          control: h(Toggle, { checked: histMark, onChange: setHistMark, label: '标出已经回应过的' }),
+          title: '回应标记',
+          desc: '在历史记录块里给Agent已经处理过的消息做标记，省得它把旧话说第二遍。',
+          control: h(Toggle, { checked: histMark, onChange: setHistMark, label: '回应标记' }),
         }),
         h('div', { className: 'qs-row' },
           h('div', { className: 'qs-rowtext' },
-            h('span', { className: 'qs-title' }, '落盘文件'),
+            h('span', { className: 'qs-title' }, '本地历史记录位置'),
             h('span', { className: 'qs-desc qs-mono' }, state.historyLogPath ?? '')
           )
         ),
@@ -2454,18 +2439,8 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '回复消息类型' }),
         h(Row, {
           title: '回复消息类型',
-          hint: [
-            '决定回复用哪种 QQ 消息类型发。markdown 消息（msg_type=2）在旧版 PC QQ 上只显示',
-            '「暂不支持该消息类型，请用手机QQ查看」，纯文本（msg_type=0）任何版本都能看。',
-            '',
-            '· 自动（默认）：只有代码块、表格、连续两条以上列表、标题、引用才发 markdown，',
-            '  其余都是纯文本——判错方向的代价不对称，宁可少排版也别让消息直接看不见；',
-            '· 一律纯文本：全部消息都不排版，旧客户端最稳；',
-            '· 一律 markdown：官方原行为，排版最完整，旧客户端可能只看到一行提示。',
-            '',
-            '只影响正常回复。报错兜底（SDK 的 errorHandler）本来就是纯文本，不受这里影响。',
-          ].join('\n'),
-          desc: '自动档只在正文明确有结构时才发 markdown，避免旧客户端整条看不见。',
+          hint: '决定Agent发送消息格式。\n官方插件默认使用Markdown格式发送消息。旧版QQ只能看到「暂不支持该消息类型，请用手机QQ查看」的提示。\n\n自动：自动判断消息格式。\n一律使用纯文本：所有消息以纯文本格式发送。\n一律 Markdown：官方插件行为。所有消息以Markdown格式发送。支持多种排版样式。',
+          desc: '选择消息发送格式。',
           control: h(MenuSelect, {
             id: 'qs-reply-format',
             value: replyFormat,
