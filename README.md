@@ -14,10 +14,11 @@
 
     | 组件 | 版本 |
     |---|---|
-    | DeepSeek Harness（dsh） | 0.2.2-rc.1 |
+    | DeepSeek Harness（dsh） | 0.2.2-rc.5 |
     | @tencent-connect/dsh-qqbot | 0.5.5 |
     | Node.js | 22 |
 
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/wu1yi2fan/dsh-qqbot-suite)
 
 ## 安装
 
@@ -106,7 +107,7 @@ dsh plugin --profile web add github:wu1yi2fan/dsh-qqbot-suite
 
 | 组件 | 实测版本 |
 |---|---|
-| DeepSeek Harness（dsh） | 0.2.2-rc.1 |
+| DeepSeek Harness（dsh） | >= 0.2.2-rc.1 |
 | @tencent-connect/dsh-qqbot | 0.5.5 |
 | Node.js | 22 |
 
