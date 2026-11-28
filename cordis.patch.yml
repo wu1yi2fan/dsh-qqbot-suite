@@ -76,21 +76,23 @@
           maxChars: 2000
           persist: true
           markAnswered: true
-        # 冷场处理（见 idle.js）：群聊最后一条不是它自己说的、且安静超过 minutes 分钟时，
-        # 让 agent 自己决定要不要说一句；最后那条如果是被语义拦下的，则按原样补回。
-        # 分钟数上限锁死 30（会话 30 分钟回收）。
+        # 冷场处理（见 idle.js），三种模式共用同一个触发器（最后一条是被语义判
+        # 「不回」的那条 + 安静超过 minutes 分钟），区别只在触发后的动作。
+        #   recall  补回被拦下的那条；chat 只找话题；chain 接上后没人接再找一次（链深 1）。
         #   enabled       只有 true 才开（设置页的「冷场主动发言」开关）
-        #   dailyLimit    每群每天最多主动说几次
+        #   dailyLimit    每群每天最多接几次（补回）
+        #   chatDailyLimit 每群每天找话题上限（chat 模式与 chain 第二步共用）
         #   hoursStart/End 活跃时段，左闭右开；start > end 为跨夜，相等为全天
-        #   recallMissed  补回被语义判成「不回」的那条（方案 A）
         idle:
           enabled: false
+          mode: recall
           minutes: 10
+          chatMinutes: 15
           cooldownMinutes: 60
           dailyLimit: 3
+          chatDailyLimit: 2
           hoursStart: 9
           hoursEnd: 24
-          recallMissed: true
           catchUpOnStart: true
         guard:
           extras: []

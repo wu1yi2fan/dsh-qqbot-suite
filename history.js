@@ -45,6 +45,134 @@ function flat(value, max = ENTRY_MAX_CHARS) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
+export { flat as flatText }
+
+/**
+ * 合并转发（2026-11-26 加，见 dev/changes）。
+ *
+ * QQ 的合并转发经官方 SDK 拍平后长这样（换行在当前消息里保留，历史渲染时才压平）：
+ *
+ *   [群聊的聊天记录]
+ *   === 消息 1 ===
+ *   [发送者] 某人
+ *
+ *   === 消息 2 ===
+ *   [消息内容] 文字
+ *   [发送者] 某人
+ *   [附件1] 类型:图片 文件名:… URL:https://…
+ *
+ * 为什么要单独识别：转发记录是**别的群的对话**，里面的人在跟别人说话。
+ * 2026-11-26 的事故就是它把转发里的提问当成了问自己的（还把另一个 bot 在
+ * 那个群里的回答复述了一遍）。渲染时打【转发】边界标记 + 压成摘要，
+ * 附带的 URL / 文件名噪音一并去掉——不然一条转发就能吃掉整个注入窗口。
+ */
+
+/** 头部形如 `[群聊的聊天记录]` / `[某人转发的聊天记录]`；内层引用是 `[聊天记录]`，不带前缀。 */
+const FORWARD_HEADER_RE = /^\[[^\][]*聊天记录]\s*/
+
+/** 判断一段正文是不是合并转发记录。压平过（历史渲染）和多行的（当前消息）都认。 */
+export function isForwardText(text) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (s === '' || s.length > 8000) return false
+  return FORWARD_HEADER_RE.test(s) && s.includes('=== 消息')
+}
+
+/**
+ * 转发摘要：保留「发送者：内容」列表，丢附件元数据与关联消息噪音。
+ * `maxChars` 控制总长，超了截断——目的只是让它知道里面大概聊了什么，不是让它答题。
+ */
+export function forwardDigest(text, maxChars = 200) {
+  const one = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (!isForwardText(one)) return ''
+  const cap = Number.isFinite(maxChars) && maxChars > 20 ? Math.floor(maxChars) : 200
+  const header = one.match(FORWARD_HEADER_RE)?.[0] ?? ''
+  const segs = one.slice(header.length).split(/===\s*消息\s*\d+\s*===/)
+  const parts = []
+  let used = 0
+  for (const seg of segs) {
+    // 只看正文段：[附件N]（URL / 文件名）和 [关联消息]（引用元数据）整段丢掉。
+    const cut = seg.split(/\[关联消息]|\[附件\d]/)[0]
+    const sender = cut.match(/\[发送者]\s*([^\[]{1,24})/)?.[1]?.trim() ?? ''
+    let content = [...cut.matchAll(/\[消息内容]\s*([^\[]*)/g)]
+      .map((m) => m[1].replace(/\s+/g, ' ').trim())
+      .filter((t) => t !== '')
+      .join(' ')
+    if (content === '' && /\[附件\d]/.test(seg)) content = '[图片]'
+    const piece = content === '' ? sender : sender === '' ? content : `${sender}：${content}`
+    if (piece.trim() === '') continue
+    if (used + piece.length > cap) {
+      parts.push('…')
+      break
+    }
+    parts.push(piece)
+    used += piece.length + 2
+  }
+  return parts.join(' / ').trim()
+}
+
+/**
+ * 群成员短码：senderId 前 8 位。
+ *
+ * 为什么要短码而不是全量 openid：QQ 的 openid 是 32 位十六进制，一条记录里
+ * 出现两次（发送人 + @）就吃掉 64 个字符的 prompt；而前 8 位在同一群里已经
+ * 足够区分人（历史环最多 200 条），且能让人和 @ 的短码直接对上。
+ *
+ * 机器人自己的条目 senderId 固定是 `'bot'`（见 `botEntry`），没有短码。
+ */
+export function shortCode(senderId) {
+  const id = typeof senderId === 'string' ? senderId.trim() : ''
+  return id === '' || id === 'bot' ? '' : id.slice(0, 8)
+}
+
+/**
+ * 短码 → 群昵称 的映射（同一个 id 后出现的昵称覆盖前面的，改过群名片就跟新的）。
+ *
+ * `extra` 用来补「当前发言人」：判断那一刻的最后一条消息往往还没进环，
+ * 它 @ 自己时只有靠这份补录才解析得出昵称。
+ *
+ * 只收有昵称的条目：没昵称的解析结果跟「对不上人」没区别，反而会挡住
+ * `renderMentions()` 的 `@某人(短码)` 兜底。
+ */
+export function memberNames(entries, extra) {
+  const map = new Map()
+  const add = (code, name) => {
+    const key = typeof code === 'string' ? code.slice(0, 8) : ''
+    const value = typeof name === 'string' ? name.trim() : ''
+    if (key !== '' && value !== '') map.set(key, value.slice(0, 24))
+  }
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry?.bot === true || entry?.senderId === 'bot') continue
+    // `sid` 是结构化上下文里的短码（语义日志回放走这条），`senderId` 是环里/官方条目的全量 id。
+    const code = typeof entry?.sid === 'string' && entry.sid !== '' ? entry.sid : shortCode(entry?.senderId)
+    add(code, entry?.senderName ?? entry?.name)
+  }
+  if (extra !== null && typeof extra === 'object') {
+    add(typeof extra.sid === 'string' && extra.sid !== '' ? extra.sid : shortCode(extra.senderId), extra.name)
+  }
+  return map
+}
+
+/**
+ * 把正文里的 `<@openid>` 归一化成 `@群昵称(短码)`。
+ *
+ * 为什么必须归一化：QQ 群消息的 content 里，@ 元素就是原样的 `<@!32位openid>`。
+ * 判官模型看到裸 openid 无从知道那是谁，历史里只要出现一次「带这串 → 机器人回过」，
+ * 它就会把任意一条带 `<@...>` 的消息当成「@ 了机器人」——2026-11-25 19:43 的误判
+ * 就是这么来的（`<@921FA127…>` 其实是发送者 Hamura 自己的 id）。
+ *
+ * 解析不到昵称时写 `@某人(短码)`：至少保留短码，模型能自己跟发送人的短码比对。
+ */
+export function renderMentions(text, names) {
+  const body = typeof text === 'string' ? text : ''
+  if (body === '' || body.indexOf('<@') === -1) return body
+  const map = names instanceof Map ? names : new Map()
+  return body.replace(/<@!?([^<>\s]+)>/g, (whole, rawId) => {
+    const code = shortCode(rawId)
+    if (code === '') return whole
+    const name = map.get(code)
+    return `@${typeof name === 'string' && name !== '' ? name : '某人'}(${code})`
+  })
+}
 
 /** 本地时间 HH:MM（历史里给人看的是钟点，不是时间戳）。 */
 export function clockOf(at) {
@@ -67,12 +195,19 @@ export function pickWindow(entries, options = {}) {
   let used = 0
   for (let i = list.length - 1; i >= 0 && picked.length < limit; i -= 1) {
     const entry = list[i]
-    const cost = flat(entry?.text).length + 24
+    // 转发条目的原始正文可以上千字（URL / 文件名都在里面），按摘要长度计价，
+    // 不然一条转发就把 maxChars 吃光、把别人挤出去。
+    const cost = flat(entryBodyOf(entry)).length + 24
     if (picked.length > 0 && used + cost > maxChars) break
     picked.push(entry)
     used += cost
   }
   return picked.reverse()
+}
+
+/** 渲染口径下的正文：转发条目用摘要，普通条目用原文。 */
+function entryBodyOf(entry) {
+  return isForwardText(entry?.text) === true ? forwardDigest(entry?.text) : entry?.text
 }
 
 /**
@@ -82,16 +217,30 @@ export function pickWindow(entries, options = {}) {
  * @returns {string} 空字符串表示没内容可注入。
  */
 export function renderHistoryBlock(entries, options = {}) {
-  const picked = pickWindow(entries, options)
+  // `excludeBot`（2026-11-26 加，找话题场景用）：机器人自己的发言不当素材，
+  // 由调用方单独渲染成「你最近说过的话」块（见 idle.js: ownBlockFor）。
+  const list = options.excludeBot === true && Array.isArray(entries)
+    ? entries.filter((entry) => entry?.bot !== true)
+    : entries
+  const picked = pickWindow(list, options)
   if (picked.length === 0) return ''
   const markAnswered = options.markAnswered !== false
   const nameOf = typeof options.nameOf === 'function' ? options.nameOf : (entry) => entry?.name ?? ''
+  // @ 的解析范围用**整条环**而不是窗口：被 @ 的人可能刚好落在窗口外，
+  // 用窗口建映射会把它渲染成 `@某人(短码)`，等于白丢一个能对上的名字。
+  const names = memberNames(entries)
+  let hasForward = false
   const lines = picked.map((entry) => {
     const mark = markAnswered && entry?.answered === true ? '✓' : ' '
     const who = flat(nameOf(entry) || entry?.name || entry?.senderId || '某人', 24)
     const id = typeof entry?.senderId === 'string' ? entry.senderId.slice(0, 8) : ''
     const tag = entry?.bot === true || id === '' ? who : `${who}(${id})`
-    return `${mark} ${clockOf(entry?.at)} ${tag}：${flat(entry?.text)}`
+    // 转发条目：压成摘要 + 打边界标记，原始的 URL / 文件名不进 prompt。
+    if (isForwardText(entry?.text)) {
+      hasForward = true
+      return `${mark} ${clockOf(entry?.at)} ${tag}：【转发】${forwardDigest(entry?.text, 160)}`
+    }
+    return `${mark} ${clockOf(entry?.at)} ${tag}：${flat(renderMentions(entry?.text, names))}`
   })
   const title = markAnswered
     ? `[群聊记录（最近 ${picked.length} 条，旧 → 新；✓ = 你已经回应过）]`
@@ -99,6 +248,8 @@ export function renderHistoryBlock(entries, options = {}) {
   return [
     '',
     title,
+    // 窗口里有转发才带这段说明：不是固定尾注，避免每轮都白占字数。
+    ...(hasForward ? [T['history.forward.legend']] : []),
     ...lines,
     T['history.outro'],
   ].join('\n')
@@ -111,14 +262,27 @@ export function renderHistoryBlock(entries, options = {}) {
  * 现在只有一条注入路径：非 @ 的消息也走官方 `buildAgentBody()` 渲染，
  * 所以「✓ = 已回复」这个信息只能塞进 content 前缀（官方渲染器不认识额外字段）。
  * 语义判断那条路要传 `markAnswered: false`，否则判定输入里会多一个 ✓。
+ *
+ * 发送人短码（2026-11-25 加）：官方渲染器写死了 `[名字 (senderId)]`，喂全量
+ * openid 的话每条记录后面挂 32 位十六进制。这里只给前 8 位，渲染成
+ * `[风卷残云 (F6BD1EFC)]`，跟消息里 `@名字(短码)` 的短码对得上。
+ * **只改这一份注入用条目**：看门狗配对读的是 `ctx.message` 自带的全量 senderId，
+ * 不是这里的；改这里不影响配对。
+ *
+ * 正文里的 `<@openid>` 同 `renderHistoryBlock()`：归一化成 `@群昵称(短码)`。
  */
 export function toSdkEntries(entries, options = {}) {
   const markAnswered = options.markAnswered !== false
+  const names = memberNames(entries)
   return pickWindow(entries, options).map((entry) => {
-    const body = flat(entry?.text)
+    // 转发条目（2026-11-26 加）：SDK 注入没有块级说明可插，边界信息只能
+    // 内联进正文前缀——比【转发】多一句，因为这里没有 legend 行兜底。
+    const isForward = isForwardText(entry?.text)
+    const body = isForward ? `【转发·别的群的聊天记录，里面的人在跟别人说话】${forwardDigest(entry?.text)}` : flat(renderMentions(entry?.text, names))
     const mark = markAnswered && entry?.answered === true ? '✓ ' : ''
+    const code = shortCode(entry?.senderId) || (typeof entry?.senderId === 'string' ? entry.senderId : '')
     return {
-      senderId: typeof entry?.senderId === 'string' ? entry.senderId : '',
+      senderId: code,
       senderName: entry?.name ?? '',
       content: `${mark}${body}`,
       messageId: typeof entry?.id === 'string' ? entry.id : '',

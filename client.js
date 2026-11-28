@@ -484,6 +484,19 @@ window.__ModuleLoader__.load({
       agent: '模型识别',
     }
 
+    // 冷场模式（后端 config.js / idle.js：IDLE_MODES）。三种共用同一个触发器，
+    // 区别只在触发后的动作；只有 chain 里「接上」和「找话题」先后生效。
+    const IDLE_MODES = [
+      { value: 'recall', label: '接上：补回被拦下的那条' },
+      { value: 'chat', label: '找话题：让 Agent 自己开话头' },
+      { value: 'chain', label: '接上后没人接，再找话题' },
+    ]
+    const IDLE_MODE_LABELS = {
+      recall: '只接上',
+      chat: '只找话题',
+      chain: '接上后找话题',
+    }
+
     // 回复的消息类型（后端 config.js: REPLY_FORMATS）。auto 是「按正文判断」。
     const REPLY_FORMAT_OPTIONS = [
       { value: 'auto', label: '自动（特殊消息使用markdown格式发送）' },
@@ -558,10 +571,12 @@ window.__ModuleLoader__.load({
      * `ok` 是「有没有真的发到群里」，跟「该不该回」是两件事，别和上周的判定混着看。
      */
     function idleRowLabel(item) {
+      // 链式第二步（补回发过、没人接、再找话题）单独认出来，不然事后分不清
+      // 「冷场找的话」和「接完话没人接又找的」。
       const kind = item?.kind === 'missed'
         ? '回复被语义识别拦截的消息'
         : item?.kind === 'chat'
-          ? '自己找话'
+          ? (item?.reason === 'chain' ? '接话没人接，找话题' : '自己找话')
           : item?.kind === 'drop'
             ? '占位符被拦下'
             : '主动发言'
@@ -983,16 +998,20 @@ window.__ModuleLoader__.load({
       // 多条消息合并：开着才显示间隔时长（秒）。默认关，跟后端 DEFAULT_CONFIG 一致。
       const [mergeOn, setMergeOn] = react.useState(false)
       const [mergeSeconds, setMergeSeconds] = react.useState('10')
-      // 冷场主动发言：群里安静超过 idleMinutes 分钟、且最后一条不是它说的，才触发。
+      // 冷场主动发言：最后一条是被语义判「不回」的那条、且安静超过 idleMinutes 分钟，才触发。
       // 分钟数上限锁死 30（后端 LIMITS.idleMinutes），超过就要 resume 被回收的会话。
       const [idleOn, setIdleOn] = react.useState(false)
+      const [idleMode, setIdleMode] = react.useState('recall')
       const [idleMinutes, setIdleMinutes] = react.useState('10')
+      // 链式找话题的等待（分钟）：从「接上」触发起算，只有 chain 模式用到。
+      const [idleChatMinutes, setIdleChatMinutes] = react.useState('15')
       // 两次主动发言的最小间隔（分钟），默认 60。调小 = 允许更频繁开头。
       const [idleCooldown, setIdleCooldown] = react.useState('60')
       const [idleDaily, setIdleDaily] = react.useState('3')
+      // 每天找话题上限：chat 模式与 chain 第二步共用，与接上的额度分开记。
+      const [idleChatDaily, setIdleChatDaily] = react.useState('2')
       const [idleHourStart, setIdleHourStart] = react.useState('9')
       const [idleHourEnd, setIdleHourEnd] = react.useState('24')
-      const [idleMissed, setIdleMissed] = react.useState(true)
       const [idleCatchUp, setIdleCatchUp] = react.useState(true)
       const [timeoutMs, setTimeoutMs] = react.useState('8000')
       // 判断模型：'' = 跟随默认模型，'provider/model' = 指定，MODEL_MANUAL = 用手填的那串。
@@ -1100,12 +1119,16 @@ window.__ModuleLoader__.load({
         // 配置里存毫秒，页面上按「秒」显示：四舍五入，最少 1 秒（填 0 消息会永远不出队）。
         setMergeSeconds(String(Math.max(1, Math.round((next.merge?.windowMs ?? 10000) / 1000))))
         setIdleOn(next.idle?.enabled === true)
+        setIdleMode(IDLE_MODES.some((item) => item.value === next.idle?.mode)
+          ? next.idle.mode
+          : (next.idle?.mode ?? 'recall'))
         setIdleMinutes(String(next.idle?.minutes ?? 10))
+        setIdleChatMinutes(String(next.idle?.chatMinutes ?? 15))
         setIdleCooldown(String(next.idle?.cooldownMinutes ?? 60))
         setIdleDaily(String(next.idle?.dailyLimit ?? 3))
+        setIdleChatDaily(String(next.idle?.chatDailyLimit ?? 2))
         setIdleHourStart(String(next.idle?.hoursStart ?? 9))
         setIdleHourEnd(String(next.idle?.hoursEnd ?? 24))
-        setIdleMissed(next.idle?.recallMissed !== false)
         setIdleCatchUp(next.idle?.catchUpOnStart !== false)
         // 「立即回复」默认选最近活跃的那个群；已经选过且还在列表里就保持不动
         // （保存一次设置就把用户的选择重置掉很烦）。
@@ -1386,9 +1409,11 @@ window.__ModuleLoader__.load({
           ['qs-hist-window', '最多带多少条', histWindow, 0, 50, 'contents'],
           ['qs-hist-chars', '最多带多少字', histChars, 200, 8000, 'contents'],
           ['qs-watch-seconds', '超时阈值', watchSeconds, 3, 120, 'rhythm'],
-          ['qs-idle-minutes', '冷场间隔（分钟）', idleMinutes, 1, 30, 'rhythm'],
+          ['qs-idle-minutes', '等回复时长（分钟）', idleMinutes, 1, 30, 'rhythm'],
+          ['qs-idle-chat-minutes', '链式找话题等待（分钟）', idleChatMinutes, 1, 120, 'rhythm'],
           ['qs-idle-cooldown', '两次发言最小间隔（分钟）', idleCooldown, 1, 240, 'rhythm'],
-          ['qs-idle-daily', '每天最多主动说几次', idleDaily, 1, 20, 'rhythm'],
+          ['qs-idle-daily', '每天最多接几次', idleDaily, 1, 20, 'rhythm'],
+          ['qs-idle-chat-daily', '每天找话题上限', idleChatDaily, 1, 20, 'rhythm'],
           ['qs-idle-from', '活跃时段起始（点）', idleHourStart, 0, 23, 'rhythm'],
           ['qs-idle-to', '活跃时段结束（点）', idleHourEnd, 0, 24, 'rhythm'],
         ]
@@ -1469,13 +1494,15 @@ window.__ModuleLoader__.load({
               },
               idle: {
                 enabled: idleOn,
+                mode: IDLE_MODES.some((item) => item.value === idleMode) ? idleMode : 'recall',
                 // 留空按默认值算；越界在 firstOutOfRange 就拦下了，这里只做兜底。
                 minutes: numberOf(idleMinutes, 10),
+                chatMinutes: numberOf(idleChatMinutes, 15),
                 cooldownMinutes: numberOf(idleCooldown, 60),
                 dailyLimit: numberOf(idleDaily, 3),
+                chatDailyLimit: numberOf(idleChatDaily, 2),
                 hoursStart: numberOf(idleHourStart, 9),
                 hoursEnd: numberOf(idleHourEnd, 24),
-                recallMissed: idleMissed,
                 catchUpOnStart: idleCatchUp,
               },
               guard: {
@@ -2119,21 +2146,35 @@ window.__ModuleLoader__.load({
         }),
 
         // ── 冷场主动发言：默认关，整组收进折叠块，收起来只占一行 ──
-        // 顺序：开关 → 触发（间隔）→ 频率（最小间隔 / 每天上限 / 活跃时段）→ 行为（补回）→ 记录。
+        // 顺序：开关 → 模式 → 触发（等回复时长）→ 频率（冷却 / 每天 / 活跃时段）→ 行为 → 记录。
         h(Collapse, {
           title: '冷场主动发言',
           badge: idleOn ? '已开启' : '已关闭',
         },
           h(Row, {
             title: '冷场主动发言',
-            hint: '触发条件：群里最后一条不是Agent发言，且已经安静超过一定时间。\n如果最后一条消息之前被语义识别判定为不回，插件会绕过语义识别，让Agent尝试回复这条消息；否则插件告诉它群里安静了多久，说什么、说不说都让它自己决定。\n注意：开启后Agent仍然可能选择不回复。',
-            desc: '群聊安静一段时间、最后一句不是它说的，就让 Agent 自己决定要不要接一句。默认关闭。',
+            hint: '触发条件：最后一条消息被语义识别判定为不回，且已经安静超过一定时间。\n'
+              + '触发后做什么由模式决定：只接上（补回那条）、只找话题，或接上后还没人接、再找一次话题。\n'
+              + '注意：开启后 Agent 仍然可能选择不回复（空输出 = 什么都不发）。',
+            desc: '群里有人说话没被回、安静一段时间后，让 Agent 自己决定要不要接一句。默认关闭。',
             control: h(Toggle, { checked: idleOn, onChange: setIdleOn, label: '冷场主动发言' }),
           }),
 
           idleOn ? h(Row, {
-            title: '冷场间隔',
-            hint: '群里安静多久之后可以开口。最长支持 30 分钟。',
+            title: '冷场模式',
+            desc: IDLE_MODE_LABELS[idleMode] ?? '只接上',
+            control: h(MenuSelect, {
+              id: 'qs-idle-mode',
+              value: idleMode,
+              options: IDLE_MODES,
+              onChange: setIdleMode,
+              ariaLabel: '冷场模式',
+            }),
+          }) : null,
+
+          idleOn ? h(Row, {
+            title: '等回复时长',
+            hint: '被语义判定不回的那条消息说完之后，安静多久才算「没人接」。最长支持 30 分钟。',
             desc: '安静多久判定为冷场。范围 1–30 分钟。',
             control: h(NumberField, {
               id: 'qs-idle-minutes',
@@ -2142,6 +2183,22 @@ window.__ModuleLoader__.load({
               max: 30,
               step: 1,
               onChange: setIdleMinutes,
+              unit: '分钟',
+            }),
+          }) : null,
+
+          idleOn && idleMode === 'chain' ? h(Row, {
+            title: '链式找话题等待',
+            hint: '从「接上」触发那一刻起算。到点还是没人说话，就让 Agent 换个角度再抛一次话头；'
+              + '有人接了话（说了任何话），这一轮就直接结束。链深锁死 1：找话题之后不会再接第三步。',
+            desc: '接上之后等多久才找话题。范围 1–120 分钟，默认 15。',
+            control: h(NumberField, {
+              id: 'qs-idle-chat-minutes',
+              value: idleChatMinutes,
+              min: 1,
+              max: 120,
+              step: 1,
+              onChange: setIdleChatMinutes,
               unit: '分钟',
             }),
           }) : null,
@@ -2162,9 +2219,8 @@ window.__ModuleLoader__.load({
           }) : null,
 
           idleOn ? h(Row, {
-            title: '发言次数',
-            desc: '每群单独算。到点当天不再开口。另外主动说过之后如果半小时没人接，也当天收手——'
-              + '没人理还继续说，那就成自言自语了。',
+            title: '接话次数',
+            desc: '每群每天最多「接上」几次（补回被拦下的那条）。到点当天不再接。',
             control: h(NumberField, {
               id: 'qs-idle-daily',
               value: idleDaily,
@@ -2172,6 +2228,21 @@ window.__ModuleLoader__.load({
               max: 20,
               step: 1,
               onChange: setIdleDaily,
+              unit: '次',
+            }),
+          }) : null,
+
+          idleOn && idleMode !== 'recall' ? h(Row, {
+            title: '找话题次数',
+            desc: '每群每天最多主动找话题几次。说完没人接，半小时后当天收手——'
+              + '没人理还继续说，那就成自言自语了。',
+            control: h(NumberField, {
+              id: 'qs-idle-chat-daily',
+              value: idleChatDaily,
+              min: 1,
+              max: 20,
+              step: 1,
+              onChange: setIdleChatDaily,
               unit: '次',
             }),
           }) : null,
@@ -2201,14 +2272,6 @@ window.__ModuleLoader__.load({
               }),
               h('span', { className: 'qs-unit' }, '点')
             ),
-          }) : null,
-
-          idleOn ? h(Row, {
-            title: '补回被拦下的那条',
-            desc: idleMissed
-              ? '最后一条是被语义判定「不用回」的话时，安静够久就按原样补回去让它看一眼。'
-              : '只让它自己找话；被语义判成「不回」的那条不再补回。',
-            control: h(Toggle, { checked: idleMissed, onChange: setIdleMissed, label: '补回被拦下的那条' }),
           }) : null,
 
           idleOn ? h(Row, {
@@ -3123,9 +3186,10 @@ window.__ModuleLoader__.load({
             h('span', { className: 'qs-status-val' },
               state.idle?.enabled !== true
                 ? '已关闭'
-                : `安静 ${state.idle?.minutes ?? 10} 分钟 · 每群每天最多 ${state.idle?.dailyLimit ?? 3} 次`
+                : `${IDLE_MODE_LABELS[state.idle?.mode] ?? '只接上'} · 安静 ${state.idle?.minutes ?? 10} 分钟`
+                  + ` · 每天接 ${state.idle?.dailyLimit ?? 3} 次`
+                  + (state.idle?.mode === 'recall' ? '' : ` · 找话题 ${state.idle?.chatDailyLimit ?? 2} 次/天`)
                   + ` · ${state.idle?.hoursStart ?? 9}:00–${state.idle?.hoursEnd ?? 24}:00`
-                  + (state.idle?.recallMissed === false ? ' · 只自己找话' : ' · 补回被拦下的那条')
             ),
             h('span', { className: 'qs-status-key' }, '群聊图片'),
             h('span', { className: 'qs-status-val' },

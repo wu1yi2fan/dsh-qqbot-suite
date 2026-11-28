@@ -17,12 +17,17 @@ import {
 } from './images-recall.js'
 import {
   IDLE_COOLDOWN_MIN_MAX,
+  IDLE_CHAT_DAILY_MAX,
+  IDLE_CHAT_DAILY_MIN,
+  IDLE_CHAT_MINUTES_MAX,
+  IDLE_CHAT_MINUTES_MIN,
   IDLE_COOLDOWN_MIN_MIN,
   IDLE_DAILY_MAX,
   IDLE_DAILY_MIN,
   IDLE_HOUR_MAX,
   IDLE_MINUTES_MAX,
   IDLE_MINUTES_MIN,
+  IDLE_MODES,
 } from './idle.js'
 import { PROMPT_ITEMS, PROMPT_TEXT } from './prompts.js'
 
@@ -153,11 +158,15 @@ export const LIMITS = {
   // 默认值 10 秒（10000），值越大每条没点名的消息在群里越慢，由用户自己权衡。
   // 下限仍留 200 毫秒：设置页按「秒」填（最小 1 秒），手改 settings.json 才用得到毫秒级。
   mergeWindowMs: [200, 600000],
-  // 冷场间隔：上限锁死 30 分钟（见 idle.js：超过它就要 resume 一个已被回收的会话）。
+  // 冷场间隔（等回复时长）：上限锁死 30 分钟（见 idle.js：超过它就要 resume 一个已被回收的会话）。
   idleMinutes: [IDLE_MINUTES_MIN, IDLE_MINUTES_MAX],
+  // 链式找话题的等待：从「接上」触发起算，只用于 chain 模式。
+  idleChatMinutes: [IDLE_CHAT_MINUTES_MIN, IDLE_CHAT_MINUTES_MAX],
   // 两次主动发言的最小间隔：下限 1 分钟（测试用），上限 240 分钟（4 小时，够克制了）。
   idleCooldownMinutes: [IDLE_COOLDOWN_MIN_MIN, IDLE_COOLDOWN_MIN_MAX],
   idleDailyLimit: [IDLE_DAILY_MIN, IDLE_DAILY_MAX],
+  // 每天找话题上限：模式 2 与模式 3 第二步共用，与接上的额度分开记。
+  idleChatDailyLimit: [IDLE_CHAT_DAILY_MIN, IDLE_CHAT_DAILY_MAX],
   // 活跃时段：起点 0–23，终点 0–24（24 = 到当天结束）。
   idleHourStart: [0, IDLE_HOUR_MAX - 1],
   idleHourEnd: [0, IDLE_HOUR_MAX],
@@ -185,9 +194,11 @@ const NUMERIC_FIELDS = [
   ['最多带多少字', 'historyMaxChars', (c) => c?.history?.maxChars],
   ['超时阈值', 'watchMs', (c) => c?.timeout?.ms],
   ['合并窗口', 'mergeWindowMs', (c) => c?.merge?.windowMs],
-  ['冷场间隔（分钟）', 'idleMinutes', (c) => c?.idle?.minutes],
+  ['等回复时长（分钟）', 'idleMinutes', (c) => c?.idle?.minutes],
+  ['链式找话题等待（分钟）', 'idleChatMinutes', (c) => c?.idle?.chatMinutes],
   ['两次发言最小间隔（分钟）', 'idleCooldownMinutes', (c) => c?.idle?.cooldownMinutes],
-  ['每天最多主动说几次', 'idleDailyLimit', (c) => c?.idle?.dailyLimit],
+  ['每天最多接几次', 'idleDailyLimit', (c) => c?.idle?.dailyLimit],
+  ['每天找话题上限', 'idleChatDailyLimit', (c) => c?.idle?.chatDailyLimit],
   ['活跃时段起始（点）', 'idleHourStart', (c) => c?.idle?.hoursStart],
   ['活跃时段结束（点）', 'idleHourEnd', (c) => c?.idle?.hoursEnd],
 ]
@@ -311,23 +322,27 @@ export const DEFAULT_CONFIG = {
     // 群聊放行清单，空数组 = 群里不给任何工具（read_image 另按图片模式追加）。
     allow: [...DEFAULT_GROUP_TOOLS],
   },
-  // 冷场处理（见 idle.js）：
-  //   - 群聊最后一条不是它自己说的、且安静超过 minutes 分钟 → 交给 agent 决定说不说；
-  //   - 最后那条如果是被语义判成「不回」的（semantic-no），按原样补回（recallMissed）。
-  // 分钟数上限锁死 30：dsh-qqbot 默认 30 分钟回收会话，超过就要 resume，不值当。
+  // 冷场处理（见 idle.js），三种模式共用同一个触发器
+  // （最后一条是被语义判「不回」的那条 + 安静超过 minutes 分钟），区别只在触发后的动作：
+  //   recall  补回被拦下的那条；
+  //   chat    不补回，发场景说明让 agent 自己找话题；
+  //   chain   先补回，chatMinutes 后仍没人接再找一次话题（链深锁死 1，找完即止）。
   idle: {
     // 默认关：这是个会主动说话的开关，得用户自己确认要。
     enabled: false,
+    mode: 'recall',
     minutes: 10,
+    // 链式找话题的等待：从「接上」触发那一刻起算。
+    chatMinutes: 15,
     // 两次主动发言的最小间隔：防止「说一句→又冷场→马上再说」的连环。
     cooldownMinutes: 60,
-    // 每群每天最多主动说几次（含补回）。到点当天不再说话。
+    // 每群每天最多接几次（补回）。到点当天不再说话。
     dailyLimit: 3,
+    // 每群每天找话题上限（模式 2 与模式 3 第二步共用）。
+    chatDailyLimit: 2,
     // 活跃时段，左闭右开；start > end 表示跨夜，start === end 表示全天。
     hoursStart: 9,
     hoursEnd: 24,
-    // 补回被语义拦下的那条（方案 A）。关掉只留「自己找话说」（方案 B）。
-    recallMissed: true,
     // 重启后要不要把「启动前收到、当时没回」的消息补上。
     // 历史环是落盘的，重启会回填，默认就接着处理它们；关掉则重启即作废。
     catchUpOnStart: true,
@@ -649,16 +664,27 @@ export function normalizeConfig(input = {}) {
     idle: {
       // 默认关：只有设置页明确打开才生效。
       enabled: idle.enabled === true,
+      // 模式三选一；非法值（含已删除的旧字段 recallMissed）一律回退默认。
+      mode: IDLE_MODES.includes(idle.mode) ? idle.mode : DEFAULT_CONFIG.idle.mode,
       minutes: intIn(idle.minutes, DEFAULT_CONFIG.idle.minutes, ...LIMITS.idleMinutes),
+      chatMinutes: intIn(
+        idle.chatMinutes,
+        DEFAULT_CONFIG.idle.chatMinutes,
+        ...LIMITS.idleChatMinutes,
+      ),
       cooldownMinutes: intIn(
         idle.cooldownMinutes,
         DEFAULT_CONFIG.idle.cooldownMinutes,
         ...LIMITS.idleCooldownMinutes,
       ),
       dailyLimit: intIn(idle.dailyLimit, DEFAULT_CONFIG.idle.dailyLimit, ...LIMITS.idleDailyLimit),
+      chatDailyLimit: intIn(
+        idle.chatDailyLimit,
+        DEFAULT_CONFIG.idle.chatDailyLimit,
+        ...LIMITS.idleChatDailyLimit,
+      ),
       hoursStart: intIn(idle.hoursStart, DEFAULT_CONFIG.idle.hoursStart, ...LIMITS.idleHourStart),
       hoursEnd: intIn(idle.hoursEnd, DEFAULT_CONFIG.idle.hoursEnd, ...LIMITS.idleHourEnd),
-      recallMissed: idle.recallMissed !== false,
       catchUpOnStart: idle.catchUpOnStart !== false,
     },
     history: {

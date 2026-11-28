@@ -49,7 +49,7 @@ import {
   writeFileAtomic,
   writeConfig,
 } from './config.js'
-import { historyRowId, readHistoryTail, readJsonlTail } from './history.js'
+import { historyRowId, memberNames, readHistoryTail, readJsonlTail, renderMentions, shortCode } from './history.js'
 // 可改写的提示词原文：与设置页共用同一份常量，页面显示的就是这里用的那句。
 import { PROMPT_GROUPS, PROMPT_TEXT as T } from './prompts.js'
 // 历史图片索引：prune 之后按磁盘现状对账（上游 media-cleaner 按 ttlHours 独立删，没有钩子，
@@ -150,18 +150,12 @@ function appendJsonl(file, entry, maxBytes = LOG_MAX_BYTES) {
 // ── 媒体缓存数量上限 ────────────────────────────────────────────────
 // 官方 dsh-qqbot 在中间件里把图片/视频/文件下载到 ~/.dsh-qqbot/media，
 // 只按 media.ttlHours 过期，不收数量上限。这里补一个兜底清理：
-// 保留最新的 maxFiles 个文件（不含本插件自己的头像），更旧的删掉。
+// 保留最新的 maxFiles 个文件（agent 正在引用的除外），更旧的删掉。
 
 /** 清理间隔：1 分钟。一次 readdir + stat 的开销远小于一条群消息的处理。 */
 const MEDIA_PRUNE_INTERVAL_MS = 60 * 1000
 /** 保护期：刚下载的文件 5 分钟内不删，避免 agent / qqbot_send_file 正在用时被清掉。 */
 const MEDIA_PRUNE_GRACE_MS = 5 * 60 * 1000
-/**
- * 本插件曾经写进 media 目录的文件前缀（头像）。
- * 现在已经不往那里写了（avatar 只返回 URL），保留这条是为了让历史缓存里的旧头像
- * 不被数量清理顺手删掉——等 prune 本身取消时一起删。
- */
-const MEDIA_PINNED_PREFIX = 'qqbot-self-avatar.'
 /** 媒体引用的最长保留时间：agent 一直不 idle（或事件丢了）也不能永远钉着。 */
 const MEDIA_REF_TTL_MS = 30 * 60 * 1000
 /** 单个 agent 最多记多少条引用，防止长会话把集合撑大。 */
@@ -336,7 +330,7 @@ export function pruneMediaDir(dir, maxFiles, options = {}) {
   const pinned = options.pinned instanceof Set ? options.pinned : new Set()
   const files = []
   for (const entry of entries) {
-    if (!entry.isFile() || entry.name.startsWith(MEDIA_PINNED_PREFIX) || pinned.has(entry.name)) continue
+    if (!entry.isFile() || pinned.has(entry.name)) continue
     try {
       files.push({ name: entry.name, mtimeMs: statSync(join(dir, entry.name)).mtimeMs })
     } catch {
@@ -377,7 +371,7 @@ export function mediaSummary(dir, maxFiles, options = {}) {
   let bytes = 0
   let pinnedCount = 0
   for (const entry of entries) {
-    if (!entry.isFile() || entry.name.startsWith(MEDIA_PINNED_PREFIX)) continue
+    if (!entry.isFile()) continue
     if (pinned.has(entry.name)) {
       pinnedCount += 1
       continue
@@ -814,6 +808,11 @@ export function gapText(ms) {
  * 和刚刚说完的一句在提示词里长得一模一样，`semantic` 就会把隔了很久的新话题当成接话，
  * 表现为「很久以前问过一句，现在群里随便说点什么它都回」。间隔超过
  * `semantic.staleMinutes` 时额外标一句，判定规则里也按这个阈值分档（见 `buildJudgeSystem`）。
+ *
+ * **发送人与 @ 一律写成「群昵称(前8位短码)」**（2026-11-25 加）：平台把 @ 元素原样
+ * 留在正文里（`<@32位openid>`），判官看着裸 openid 分不清是谁，历史上只要有一次
+ * 「带这串字符串 → 机器人回过」，它就会把「@ 自己」误判成「@ 机器人」（19:43 那次
+ * 判 YES 的直接原因）。现在两边都用同一个短码，模型能直接看出「@ 的对象就是发言人自己」。
  */
 export function buildJudgePrompt(input = {}, copy = null) {
   const history = Array.isArray(input.history) ? input.history : []
@@ -824,6 +823,12 @@ export function buildJudgePrompt(input = {}, copy = null) {
   const currentText = truncate(input.text ?? '', 1200)
   const quote = truncate(input.quote ?? '', 500)
   const staleMs = Math.max(1, staleMinutesOf({ semantic: { staleMinutes: input.staleMinutes } })) * 60000
+
+  // 短码 → 昵称：历史窗口 + 当前发言人（后者常还没进环，@ 自己时靠它才解析得出来）。
+  const senderCode = typeof input.senderId === 'string' && input.senderId !== ''
+    ? shortCode(input.senderId) || truncate(input.senderId, 8)
+    : ''
+  const names = memberNames(history, { senderId: input.senderId, name: input.sender })
 
   /** 一行记录：`[11-04 14:05 | 距上一条 4 小时 53 分] [谁] 内容`。 */
   const lineOf = (who, what, at, gapMs) => {
@@ -844,8 +849,10 @@ export function buildJudgePrompt(input = {}, copy = null) {
       const base = truncate(entry?.senderName ?? entry?.name ?? entry?.senderId ?? '某人', 32)
       // 机器人自己的发言要标出来：判定「这句是不是在接它的话」时，哪句是它说的区别很大。
       // 群历史环里机器人的 senderId 固定是 'bot'（见 history.js: botEntry）。
-      const who = entry?.bot === true || entry?.senderId === 'bot' ? `${base} (bot)` : base
-      const what = truncate(entry?.content ?? entry?.text ?? '', 300)
+      const bot = entry?.bot === true || entry?.senderId === 'bot'
+      const code = bot ? '' : (typeof entry?.sid === 'string' && entry.sid !== '' ? entry.sid : shortCode(entry?.senderId))
+      const who = bot ? `${base} (bot)` : code === '' ? base : `${base}(${code})`
+      const what = renderMentions(truncate(entry?.content ?? entry?.text ?? '', 300), names)
       const at = entryAtOf(entry)
       if (what !== '') lines.push(lineOf(who, what, at, at > 0 && lastAt > 0 ? at - lastAt : 0))
       if (at > 0) lastAt = at
@@ -870,19 +877,21 @@ export function buildJudgePrompt(input = {}, copy = null) {
   if (extraBotTexts.length > 0) {
     // 这几句没有时间（来源是 `recentTexts()` 的纯文本），说明一句，免得被当成「刚刚说的」。
     lines.push(T['judge.block.bot'])
-    for (const text of extraBotTexts) lines.push(`[机器人] ${truncate(text, 300)}`)
+    for (const text of extraBotTexts) lines.push(`[机器人] ${renderMentions(truncate(text, 300), names)}`)
     lines.push('')
   }
   if (quote !== '') {
     lines.push('【当前消息引用的内容】')
-    lines.push(quote)
+    lines.push(renderMentions(quote, names))
     lines.push('')
   }
   lines.push('【当前消息】')
   const currentAt = entryAtOf({ at: input.at })
+  // 发言人也带短码：只有它和 @ 用同一套格式，「@ 的是谁」才判得出来。
+  const senderWho = senderCode === '' ? sender : `${sender}(${senderCode})`
   lines.push(lineOf(
-    sender,
-    currentText === '' ? T['judge.block.blank'] : currentText,
+    senderWho,
+    currentText === '' ? T['judge.block.blank'] : renderMentions(currentText, names),
     currentAt,
     currentAt > 0 && lastAt > 0 ? currentAt - lastAt : 0,
   ))
@@ -940,10 +949,18 @@ export function renderJudgeInput(suite, config, record) {
   return {
     system,
     prompt: buildJudgePrompt({
-      history: history.map((item) => ({ name: item?.from ?? '', text: item?.text ?? '', at: item?.at })),
+      history: history.map((item) => ({
+        name: item?.from ?? '',
+        sid: typeof item?.sid === 'string' ? item.sid : '',
+        bot: item?.bot === true,
+        text: item?.text ?? '',
+        at: item?.at,
+      })),
       botTexts: Array.isArray(ctx.botTexts) ? ctx.botTexts : [],
       quote: typeof ctx.quote === 'string' ? ctx.quote : '',
       sender: typeof ctx.sender === 'string' ? ctx.sender : record?.sender,
+      // 旧记录没有 `senderSid`：不带短码重拼，别编一个出来。
+      senderId: typeof ctx.senderSid === 'string' ? ctx.senderSid : '',
       text: typeof ctx.text === 'string' ? ctx.text : record?.text,
       // 老记录没有 `at`：这时不写时间，别拿当前时间冒充当时的时间。
       at: Number.isFinite(ctx.at) ? ctx.at : undefined,
@@ -985,25 +1002,40 @@ async function judgeWithModel(ctx, suite, messageCtx) {
 
   // 存**结构化**上下文而不是只存渲染好的文本：重放时要能按当前模板重拼
   // （见 `renderJudgeInput()`）。字段名沿用日志里那一份，别混。
+  // `sid`（前 8 位短码）是 2026-11-25 加的：重放要用它重建「昵称(短码)」和
+  // `@名字(短码)` 的解析表，只存昵称的话回放出来的 @ 全变成 `@某人(短码)`。
   const judgeCtx = {
     // `at` 是每条消息的发送时间：没有它，重放和真实判定都没法区分「刚说完」和「几小时前」。
+    // `bot` 是 2026-11-25 补的：以前这层把「这句是它自己说的」丢了，判官看到的
+    // 机器人发言跟群友发言长得一样，`judge.material.bot` 那句「带 (bot) 的是它说的」
+    // 从来没有生效过。判定「是不是在接它的话」时这个标记很关键。
     history: history.slice(-JUDGE_CTX_HISTORY_LIMIT).map((item) => ({
       from: truncate(item?.senderName ?? item?.name ?? item?.senderId ?? '某人', 32),
+      sid: shortCode(item?.senderId),
+      bot: item?.bot === true || item?.senderId === 'bot',
       text: truncate(item?.content ?? item?.text ?? '', 300),
       at: entryAtOf(item),
     })),
     botTexts: botTexts.slice(-6).map((text) => truncate(text, 300)),
     quote: truncate(quote, 500),
     sender,
+    senderSid: shortCode(message.senderId),
     text: currentText,
     at: currentAt,
   }
 
   const clipped = buildJudgePrompt({
-    history: judgeCtx.history.map((item) => ({ name: item.from, text: item.text, at: item.at })),
+    history: judgeCtx.history.map((item) => ({
+      name: item.from,
+      sid: item.sid,
+      bot: item.bot,
+      text: item.text,
+      at: item.at,
+    })),
     botTexts: judgeCtx.botTexts,
     quote: judgeCtx.quote,
     sender,
+    senderId: message.senderId,
     text: currentText,
     at: currentAt,
     maxHistory: semantic.maxHistory,

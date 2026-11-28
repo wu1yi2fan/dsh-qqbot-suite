@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_CONFIG, IMAGE_MODES, REPLY_FORMATS, dshHomeOf } from './config.js'
 import { PROMPT_TEXT as T } from './prompts.js'
-import { HistoryRing, botEntry, entryFromMessage, toSdkEntries } from './history.js'
+import { HistoryRing, botEntry, entryFromMessage, isForwardText, toSdkEntries } from './history.js'
 import {
   imageLabel,
   imagePlaceholder,
@@ -35,6 +35,7 @@ import {
   COLD_START_SECTION_NAME,
   IdleTracker,
   chatBody,
+  chainBody,
   clearColdStart,
   coldStartAssembly,
   dayKey,
@@ -47,6 +48,7 @@ import {
   logStampOf,
   markColdStart,
   missedBody,
+  ownBlockFor,
 } from './idle.js'
 // 造官方 user 消息（和套件本体共用 host.js 的锚点解析，不各写一份）。
 import { setHostLlm, userMessageOf } from './host.js'
@@ -136,7 +138,9 @@ export function adoptState(previous) {
   // 而且丢得毫无提示（表现为重载后立刻又主动说一句，像冷却没生效）。
   const tracker = previous.idleTracker
   if (tracker !== null && typeof tracker === 'object'
-    && typeof tracker.stateOf === 'function' && typeof tracker.noteFired === 'function') {
+    && typeof tracker.stateOf === 'function'
+    && typeof tracker.noteRecallFired === 'function'
+    && typeof tracker.noteChatFired === 'function') {
     next.idleTracker = tracker
   }
   // 启动时间也继承：它是「本次进程」的视角，不是「这个模块实例」的。
@@ -566,6 +570,29 @@ function applyDroppedQuotes(target, msg) {
   const content = typeof msg.content === 'string' ? msg.content : ''
   if (content.includes(block)) return
   msg.content = content.trim() === '' ? block : `${content.trimEnd()}\n\n${block}`
+}
+
+/**
+ * 当前消息是合并转发时，在正文末尾补一段来源说明（2026-11-26 加，见 dev/changes）。
+ *
+ * 背景：转发记录是别的群的对话，里面的人在跟别人说话。2026-11-26 09:55 那条
+ * 转发走 mention 直接放行（不走语义判断），agent 看到的正文就是拍平的
+ * `[群聊的聊天记录] === 消息 N === …`，没有任何「这是别的群」的边界——它把
+ * 记录里对另一个 bot 的提问当成了问自己的，还把另一个 bot 的回答复述了一遍。
+ *
+ * 只能追加在末尾：看门狗按正文子串配对、`(@you)` 前缀是官方补的，头部动不得
+ * （和 `applyImageText` / `applyDroppedQuotes` 同一约束）。
+ * 记环在这层之前已经完成（`rememberGroupMessage` 记的是原始正文），
+ * 所以追加不会污染历史环。
+ */
+function applyForwardNote(target, msg) {
+  if (msg === null || typeof msg !== 'object') return
+  const content = typeof msg.content === 'string' ? msg.content : ''
+  if (content === '' || !isForwardText(content)) return
+  const raw = T['forward.current.hint']
+  const hint = typeof target?.suite?.copy === 'function' ? target.suite.copy(raw) : raw
+  if (content.includes(hint)) return
+  msg.content = `${content.trimEnd()}\n\n${hint}`
 }
 
 /**
@@ -1917,19 +1944,22 @@ function logIdle(target, groupId, decision, reason, now, fired = false) {
 }
 
 /**
- * 冷场补回时，那条消息自己的图片路径块。
+ * 冷场时，那条消息自己的图片路径块。
  *
  * 只认 `image.mode = 'agent'`：另外两种模式图片根本没下载，索引里不会有行。
  * 查不到（索引被上限滚掉、文件已删）就返回空串——正文退回只有 `[图片×1]`，
  * 跟改动前一样，不会更糟。
+ *
+ * 补回（missed）和找话题（chat）共用，`from` 只进日志用来区分是哪一类给的图：
+ * 排查「图给了没读」时要先知道这次是补回还是找话题触发的。
  */
-function idleImageBlock(target, groupId, entry) {
+function idleImageBlock(target, groupId, entry, from = 'idle-recall') {
   if (target.imageMode !== 'agent') return ''
   const file = target.suite?.paths?.imageIndex ?? ''
   const messageId = typeof entry?.id === 'string' ? entry.id : ''
   if (file === '' || messageId === '') return ''
   const block = messageImageBlock(file, { groupId, messageId })
-  logImageHandoff(target, 'idle-recall', groupId, messageId, imagePathsOfBlock(block))
+  logImageHandoff(target, from, groupId, messageId, imagePathsOfBlock(block))
   return block
 }
 
@@ -1953,27 +1983,40 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   // 上一轮还在跑：这时候插一句会打断它（followup 会排队），而且正文还没决定说什么。
   if (agent.status === 'running') return { ok: false, reason: 'agent-busy' }
 
-  const historyBlock = historyBlockFor(ring, target.historyConfig)
-  // 补回时必须把那条自己的图一起给：被拦下的图没进过官方正文，只凭 `[图片×1]`
-  // 它既看不到内容也没法 read_image，实测就输出一句「不接」直接发进群。
-  const imageBlock = decision.kind === 'missed' ? idleImageBlock(target, groupId, entry) : ''
+  // 找话题（chat / chain）把机器人自己的发言拆出历史块，单独渲染成边界块；
+  // 补回（missed）不拆：它是答一条具体消息，看到自己之前说过什么反而有用。
+  // 2026-11-26 18:55 它把自己 48 分钟前的评论又接了一遍，就是自己的话混在
+  // 素材里被当成了「还没聊完的话头」。
+  const chatLike = decision.kind !== 'missed'
+  const historyBlock = historyBlockFor(ring, target.historyConfig, chatLike ? { excludeBot: true } : {})
+  const ownBlock = chatLike ? ownBlockFor(ring) : ''
+  // 补回和找话题都要把那条自己的图一起给：被拦下的图没进过官方正文，只凭 `[图片×1]`
+  // 它既看不到内容也没法 read_image，实测补回会输出一句「不接」，找话题则聊到别处去。
+  // chain 第二步刻意不给：它的 entry 就是补回那条，图刚给过，再给会退化成重复描述
+  // 同一张图（2026-11-25 查日志 16:21 补回 vs 16:52 链式第二步，后者换角度是更好的结果）。
+  const imageBlock = decision.kind === 'missed' || decision.kind === 'chat'
+    ? idleImageBlock(target, groupId, entry, decision.kind === 'chat' ? 'idle-chat' : 'idle-recall')
+    : ''
   const body = decision.kind === 'missed'
     ? missedBody(entry, historyBlock, { imageBlock })
-    : chatBody({ minutes: target.idle.minutes, entry, historyBlock })
+    : decision.reason === 'chain'
+      ? chainBody({ minutes: target.idle?.chatMinutes, entry, historyBlock, ownBlock })
+      : chatBody({ minutes: target.idle.minutes, entry, historyBlock, ownBlock, imageBlock })
   // 设置页「Prompt 设置」的覆盖：historyBlock / imageBlock 都已拼进 body，一次替换全带走。
   const text = typeof target.suite?.copy === 'function' ? target.suite.copy(body) : body
   // 打标记要在 followup 之前：这一轮的 `system-prompt/assemble` 紧接着就会跑，
   // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
   markColdStart(agent)
   // 判词窗口也在这里开，是自动/手动唯一的共用落点，而且一定早于出站——
-  // 放在外面（`noteFired` / `noteManualFire`）会让「手动触发不置 awaiting」把窗口一起带走。
+  // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让「手动触发不置 awaiting」把窗口一起带走。
   try {
     target.idleTracker?.noteColdTurn?.(groupId, now)
   } catch {
     // 开窗失败不影响这一轮，最坏结果是「不接」漏一句
   }
   agent.followup(userMessageOf(text))
-  return { ok: true, reason: decision.kind }
+  // 日志里的 reason 区分来源：'missed' 接上 / 'idle' 冷场找话题 / 'chain' 链式第二步。
+  return { ok: true, reason: decision.reason === 'chain' ? 'chain' : decision.kind }
 }
 
 /**
@@ -2029,7 +2072,13 @@ async function scanIdle(target, logger) {
     try {
       const result = await fireIdle(target, manager, groupId, decision, ring, now)
       if (result.ok === true) {
-        tracker.noteFired(groupId, decision.entry, now)
+        // 两种动作分开记账：接上记补回额度（chain 模式下顺手武装链），找话题记
+        // 自己的额度并置 awaiting（说完没人接当天收手）。手动触发走 noteManualFire。
+        if (decision.kind === 'missed') {
+          tracker.noteRecallFired(groupId, decision.entry, now, target.idle?.mode === 'chain')
+        } else {
+          tracker.noteChatFired(groupId, decision.entry, now)
+        }
         target.idleSkipLogged?.delete?.(groupId)
       } else if (!TRANSIENT_IDLE_SKIPS.has(result.reason)) {
         // 只有真出错的才进冷却；agent 正在跑、拿不到 agent 都是暂时的，
@@ -2145,9 +2194,10 @@ async function fireIdleNow(target, groupId) {
   if (target.idleBusy.has(groupId)) return fail('busy', IDLE_FIRE_FAIL_TEXT.busy)
 
   const now = Date.now()
-  // 跟 decideIdle 同一套判据：没被回过的走「补回」，否则让它自己找话。
-  const kind = target.idle.recallMissed !== false && last.answered !== true ? 'missed' : 'chat'
-  const decision = { kind, entry: last, reason: 'manual' }
+  // 模式感知：chat 模式永远走找话题；recall / chain 下没回过的走「补回」。
+  // 跟自动触发的差别只在「等没等够 N 分钟」，分支规则保持一致。
+  const kind = target.idle.mode !== 'chat' && last.answered !== true ? 'missed' : 'chat'
+  const decision = { kind, entry: last, reason: kind === 'missed' ? 'missed' : 'idle' }
   const summary = {
     at: now,
     group: groupId,
@@ -2383,6 +2433,12 @@ function patchClass(QQBot, logger) {
           // 补不上不影响这条消息本身
         }
         try {
+          // 转发记录的来源说明：同样只能追加在末尾（见 applyForwardNote 注释）。
+          applyForwardNote(current, ctx?.message)
+        } catch {
+          // 补不上不影响这条消息本身
+        }
+        try {
           // 历史图片路径：同样只能追加在末尾（看门狗按正文子串配对，前缀不能动）。
           applyRecallBlock(current, ctx)
         } catch {
@@ -2594,6 +2650,22 @@ async function install(ctx) {
   return true
 }
 
+/**
+ * 启动阶段诊断：apply 走到哪一步。
+ *
+ * 为什么需要它：`startup` 在两次 await 之后才写，apply 在它之前抛错或挂起时，
+ * debug.log 里就只剩 `suite-ready`（那是套件本体的日志），看起来像「热更没发生」。
+ * 2026-11-22 实际踩过：只有 suite-ready、没有 startup/gate-install，重启才恢复。
+ * stage 判读见 AGENTS.md §8.3.2：enter → configured → startup → gate-install。
+ */
+function gateLog(suite, stage, extra = {}) {
+  try {
+    suite?.logDebug?.({ reason: 'gate-apply', allow: true, stage, ...extra })
+  } catch {
+    // 诊断日志失败不影响闸门
+  }
+}
+
 /** 插件入口。 */
 export async function apply(ctx) {
   const suite = ctx.qqbotSuite ?? ctx.get?.('qqbotSuite')
@@ -2601,7 +2673,20 @@ export async function apply(ctx) {
     ctx.logger?.warn?.('[qqbot-suite] qqbotSuite service unavailable, gate skipped')
     return
   }
+  gateLog(suite, 'enter')
+  try {
+    await runGate(ctx, suite)
+  } catch (error) {
+    gateLog(suite, 'failed', {
+      error: error instanceof Error ? error.message : String(error),
+      stack: String(error instanceof Error ? error.stack ?? '' : '').slice(0, 800),
+    })
+    throw error
+  }
+}
 
+/** 闸门本体；拆出来只为让 apply 能统一记 `failed`（apply 本身必须保持导出）。 */
+async function runGate(ctx, suite) {
   state.suite = suite
   state.judge = (messageCtx) => suite.judge(messageCtx)
   state.decide = (messageCtx) => shouldAnswer(active(), messageCtx)
@@ -2623,6 +2708,12 @@ export async function apply(ctx) {
   }
 
   const mergeNow = mergeConfig(state)
+  // 走到这里说明配置/状态继承都过了；后面两道 await 是最容易「静默挂住」的地方。
+  gateLog(suite, 'configured', {
+    mode: state.mode,
+    merge: mergeNow.enabled ? mergeNow.windowMs : false,
+    idle: state.idle.enabled ? state.idle.mode : false,
+  })
   // 模块求值期那次抢装（见 startEarlySessionPatch）：这里只等结果，好写进启动日志。
   const earlyPatch = await SESSION_EARLY_PATCH
   // 冷场要拿 dsh-qqbot 的会话管理器：patch 一次，之后每次官方建/取会话都会留下引用。
@@ -2649,7 +2740,8 @@ export async function apply(ctx) {
     // 冷却也记出来：冷却期间 decideIdle 返回 cooldown 且**不写日志**，
     // 出问题时光看 idle-skip 会以为它没跑，实际是被自己的冷却挡住了。
     idleCooldown: state.idle.enabled ? state.idle.cooldownMinutes : false,
-    idleRecall: state.idle.recallMissed,
+    idleMode: state.idle.enabled ? state.idle.mode : false,
+    idleChatMinutes: state.idle.enabled && state.idle.mode === 'chain' ? state.idle.chatMinutes : false,
     // 有几群带着冷场状态（日计数/冷却/待补回）。重载后大于 0 说明状态被正确继承了；
     // 恒为 0 就是继承断了——那时「冷却没生效」会被误当成配置问题。
     idleGroups: state.idleTracker?.groups?.size ?? 0,
@@ -2740,6 +2832,7 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   droppedQuotesBlock,
   quotedImagePath,
   applyDroppedQuotes,
+  applyForwardNote,
   mergeQueueSize: (groupId = '') => {
     const queue = active().mergeQueue.get(groupId)
     return queue === undefined ? 0 : queue.reduce((sum, item) => sum + item.messages.length, 0)
