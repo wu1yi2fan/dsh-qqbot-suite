@@ -2234,8 +2234,8 @@ window.__ModuleLoader__.load({
 
           idleOn && idleMode !== 'recall' ? h(Row, {
             title: '找话题次数',
-            desc: '每群每天最多主动找话题几次。说完没人接，半小时后当天收手——'
-              + '没人理还继续说，那就成自言自语了。',
+            desc: '每群每天最多主动找话题几次。它这一句发出去之后就算一次，'
+              + '群里没人接也不再追加——没人理还继续说，那就成自言自语了。',
             control: h(NumberField, {
               id: 'qs-idle-chat-daily',
               value: idleChatDaily,
@@ -2339,7 +2339,6 @@ window.__ModuleLoader__.load({
                 + (typeof idlePicked.time === 'string' && idlePicked.time !== '' ? ` ${idlePicked.time}` : '')
                 + ` 说的「${idlePicked.text === '' ? '（没有正文）' : idlePicked.text}」去触发：`
                 + (idlePicked.answered === true ? '它已经回过这条，会按「自己找话」走。' : '这条还没被回过，按「补回」走。')
-                + (idlePicked.muted === true ? '今天这个群的自动冷场已经收手了，手动触发不受影响。' : '')
               ) : h('p', { className: 'qs-note', key: 'target' },
                 // 群历史环是纯内存（重启即空），所以按钮会在启动后一段时间里灰着。
                 // 不写清原因，用户只会看到「按钮点不了」。

@@ -38,7 +38,6 @@ import {
   chainBody,
   clearColdStart,
   coldStartAssembly,
-  dayKey,
   decideIdle,
   historyBlockFor,
   isColdStart,
@@ -1363,8 +1362,9 @@ function dropQuiet(target, scope, targetId, text, reason = 'quiet-drop') {
  * 平时群里真有人说「这活你接不接」，它答「不接」是正常回话，不能拦。
  * `noteInbound()` 会在有人说话时把窗口清掉，所以这个窗口天然是窄的。
  *
- * 判据**不能**用 `awaiting`（2026-11-15 修）：那个字段还兼着「说完没人接就当天收手」
- * 的静音护栏，手动触发为了避免静音不置它，于是手动那一轮「不接」全漏了。
+ * 判据是 `labelAt` 这个**独立**字段（2026-11-15 拆出来的）：不能借用别的状态，
+ * 上一版借的是「说完没人接」那个标记，而手动触发为了不静音不置它，
+ * 于是手动那一轮「不接」全漏发了。
  */
 function isIdleLabel(target, scope, targetId, text) {
   if (scope !== 'group' || typeof targetId !== 'string') return false
@@ -2008,7 +2008,7 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
   markColdStart(agent)
   // 判词窗口也在这里开，是自动/手动唯一的共用落点，而且一定早于出站——
-  // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让「手动触发不置 awaiting」把窗口一起带走。
+  // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让三种动作各开一次、还得各记一遍时序。
   try {
     target.idleTracker?.noteColdTurn?.(groupId, now)
   } catch {
@@ -2051,10 +2051,9 @@ async function scanIdle(target, logger) {
       since: target.startedAt,
     })
     if (decision.kind === 'none') {
-      if (decision.mute === true) tracker.muteForDay(groupId, now)
-      // 冷却单独留一条（同一条消息只记一次）：以前它是静默返回，
+      // 冷却单独留一条（同一条消息只记一次）：它是静默返回，
       // 排查时只看到日志空白，会误判成「扫描器没跑」。
-      else if (decision.reason === 'cooldown') {
+      if (decision.reason === 'cooldown') {
         logIdleOnce(target, groupId, { kind: 'none', entry: ring[ring.length - 1] }, 'cooldown', now)
       }
       continue
@@ -2072,8 +2071,8 @@ async function scanIdle(target, logger) {
     try {
       const result = await fireIdle(target, manager, groupId, decision, ring, now)
       if (result.ok === true) {
-        // 两种动作分开记账：接上记补回额度（chain 模式下顺手武装链），找话题记
-        // 自己的额度并置 awaiting（说完没人接当天收手）。手动触发走 noteManualFire。
+        // 两种动作分开记账：接上记补回额度（chain 模式下顺手武装链），找话题记自己的额度。
+        // 手动触发走 noteManualFire。
         if (decision.kind === 'missed') {
           tracker.noteRecallFired(groupId, decision.entry, now, target.idle?.mode === 'chain')
         } else {
@@ -2132,13 +2131,10 @@ function startIdleScanner(target, logger) {
 function idleGroupOptions(target, limit = 8) {
   const list = []
   try {
-    const tracker = target.idleTracker
-    const day = dayKey(Date.now())
     for (const groupId of target.historyRing.groupIds()) {
       const ring = target.historyRing.list(groupId)
       const last = ring.length > 0 ? ring[ring.length - 1] : null
       if (last === null || typeof last !== 'object') continue
-      const state = tracker?.stateOf?.(groupId) ?? {}
       list.push({
         group: typeof groupId === 'string' ? groupId : String(groupId),
         lastAt: Number.isFinite(last.at) ? last.at : 0,
@@ -2149,8 +2145,6 @@ function idleGroupOptions(target, limit = 8) {
         text: typeof last.text === 'string' ? last.text.slice(0, 60) : '',
         lastIsBot: last.bot === true,
         answered: last.answered === true,
-        // 「今天已经收手」只影响自动触发；手动点了照样能发，这里只用来解释现状。
-        muted: state.muted === day,
       })
     }
   } catch {

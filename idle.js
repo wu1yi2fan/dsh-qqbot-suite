@@ -11,14 +11,17 @@
  * 三种模式共用同一个触发器（语义判「不回」的那条 + 安静够久），区别只在触发后做什么。
  * 只有 chain 里「接上」和「找话题」先后生效；recall 和 chat 互斥。
  *
- * 防自嗨的三道闸全部只管「找话题」：日额度（chatDailyLimit）、说完没人接
- * 30 分钟当天收手（awaiting + IDLE_SILENCE_MS）、当天静音（muted）。
- * 「接上」是响应性的（有人先说了话），不占找话题的额度，也不被它的静音连坐。
+ * 防自嗨全部落在「找话题」这条分支上，只有两条：
+ *   - 判定里的 `last-is-bot`：群历史最后一条是它自己说的 → 不算冷场，不触发。
+ *     这是用户定的口径——它刚说完，正是等别人接的时候；
+ *   - `cooldownMinutes`：两次主动发言的最小间隔（默认 60 分钟）。这个默认值同时也
+ *     盖住了 dsh-qqbot 的 `IdleEvictor`（`sessionIdleTimeout` 默认 30 分钟回收会话）：
+ *     刚回收完不会立刻又去 `getOrCreate` 重建一次会话。
+ * 日额度 `chatDailyLimit` 是硬上界；「接上」是响应性的（有人先说了话），不占这个额度。
  *
- * 为什么找话题等待的上限之外还有一条 30 分钟护栏：dsh-qqbot 的 `IdleEvictor`
- * 默认 30 分钟回收会话（`sessionIdleTimeout`），回收后 record 被删、agent 被 dispose。
- * 触发时虽然会经 `getOrCreate` 重建（见 gate.js），但重建意味着一次 resume，没必要为
- * 「冷场」付出这个代价。
+ * 曾经还有一套「说完没人接 30 分钟 → 当天静音该群」的护栏（`awaiting` / `muted`），
+ * 2026-11-30 整体删除：它跟在群里发没发出去无关，只要这一轮空输出就武装，
+ * 实际生效的场景恰好是「它一句话都没说」——与 `last-is-bot` 的口径冲突。
  *
  * 这个模块只做纯逻辑（判定、状态、拼正文），定时器和真正的 followup 在 gate.js：
  * 那边拿得到 agent，测试这边不启动宿主也能跑。
@@ -56,16 +59,9 @@ export const IDLE_CHAT_DAILY_MAX = 20
  */
 export const IDLE_MODES = ['recall', 'chat', 'chain']
 /**
- * 主动说过一次之后，这么久还没人接话就当天收手。
- * 这条是防自嗨的主护栏：没人理的群，它越说越像自言自语。
- */
-export const IDLE_SILENCE_MS = 30 * 60_000
-/**
  * 冷场那一轮的「判词窗口」时长：从把这一轮交给 agent 起算，到它把话说完为止。
  *
  * 这段时间里单独一句「不接」是决策标签漏成了正文（见 `isIdleSilence`），要当空输出吞掉。
- * **不是**静音护栏：`IDLE_SILENCE_MS` 管「说完没人接就当天收手」，两者曾经共用一个
- * `awaiting` 字段，结果手动触发不置它 → 判词窗口跟着一起没了（2026-11-15 修）。
  * 有人说话就清（`noteInbound`），所以这里只是兜底上限，10 分钟够一轮跑完还有余量。
  */
 export const IDLE_LABEL_MS = 10 * 60_000
@@ -134,13 +130,8 @@ function newGroupState() {
     armedAt: 0,
     /** 武装时的锚点消息快照：链式找话题的正文要引用它 */
     armedEntry: null,
-    /** 找话题后是否还在等有人接 */
-    awaiting: false,
-    awaitingAt: 0,
-    /** 最近一次冷场开口的时刻（判词窗口起点，与 `awaiting` 无关） */
+    /** 最近一次冷场开口的时刻（判词窗口起点） */
     labelAt: 0,
-    /** 当天不再找话题（日期键）。只挡找话题分支，不挡接上。 */
-    muted: '',
   }
 }
 
@@ -170,17 +161,13 @@ export class IdleTracker {
     state.armed = false
     state.armedAt = 0
     state.armedEntry = null
-    state.awaiting = false
-    state.awaitingAt = 0
     state.labelAt = 0
   }
 
   /**
    * 这一轮已经交给 agent 了（自动触发和设置页「立即回复」共用）。
    *
-   * 只开判词窗口，**不动 `awaiting`**：后者负责「说完没人接就当天收手」，
-   * 手动点一次就置它会顺手把该群静音一整天（见 `noteManualFire`）。
-   * 早于 `followup` 调用，才能保证出站时窗口已经开着。
+   * 只开判词窗口。早于 `followup` 调用，才能保证出站时窗口已经开着。
    */
   noteColdTurn(groupId, now) {
     const state = this.stateOf(groupId)
@@ -243,9 +230,8 @@ export class IdleTracker {
   /**
    * 「找话题」触发成功（模式 chat，或 chain 的第二步）。
    *
-   * 记找话题自己的日额度（与接上分开）；置 `awaiting`：说完没人接超过
-   * `IDLE_SILENCE_MS` 就 `muteForDay`，当天不再找话题——这是防自嗨的主护栏。
-   * **清掉武装且不置新的**：链深锁死 1，找话题这一轮之后当天不再有链。
+   * 记找话题自己的日额度（与接上分开）。**清掉武装且不置新的**：链深锁死 1，
+   * 找话题这一轮之后当天不再有链。
    */
   noteChatFired(groupId, entry, now) {
     const state = this.stateOf(groupId)
@@ -261,16 +247,6 @@ export class IdleTracker {
     state.armed = false
     state.armedAt = 0
     state.armedEntry = null
-    state.awaiting = true
-    state.awaitingAt = now
-  }
-
-  /** 找话题没人接，当天收手（只挡找话题分支；接上是响应性的，不受影响）。 */
-  muteForDay(groupId, now) {
-    const state = this.stateOf(groupId)
-    state.muted = dayKey(now)
-    state.awaiting = false
-    state.awaitingAt = 0
   }
 
   /**
@@ -278,8 +254,6 @@ export class IdleTracker {
    *
    * 和 `noteRecallFired` / `noteChatFired` 只差几件事，件件都关键：
    *   - **不动额度计数**：手动点一次不该吃掉当天的主动发言额度；
-   *   - **不置 `awaiting`**：那个标记配合 `IDLE_SILENCE_MS` 会「没人接就当天收手」，
-   *     手动试一次就把找话题静音一整天，等于帮了个倒忙；
    *   - **不武装链**：手动是试效果用的，不该顺手给群里布一条链。
    * 必须记的仍然要记：`lastHandled` 挡住 30 秒后扫描器把同一条再补一次，
    * `lastFireAt` 让冷却窗口照常生效。
@@ -316,9 +290,8 @@ export class IdleTracker {
  *   - `chain`：先补回；若已武装（补回发过）且距武装 ≥ chatMinutes，再找一次话题
  *     （kind 'chat' + reason 'chain'，正文引用武装时的锚点消息）。
  *
- * @returns {{ kind: 'missed'|'chat'|'none', entry?: object, reason: string, mute?: true, catchUp?: boolean }}
+ * @returns {{ kind: 'missed'|'chat'|'none', entry?: object, reason: string, catchUp?: boolean }}
  *   `kind: 'none'` 时 `reason` 说明为什么——调试日志里靠它定位「为什么没触发」。
- *   `mute: true` 表示找话题的「说完没人接」护栏到点了，调用方要 `muteForDay`。
  *   `since` 是本次进程的启动时间：早于它的消息只来自落盘回填，
  *   重启后不该对着昨天的记录搭话。
  */
@@ -372,9 +345,7 @@ export function decideIdle({ ring, state, config, now, since }) {
   const cooling = lastFireAt > 0 && at - lastFireAt < cooldownMin * 60_000
   const recallUsed = st.day === day && Number.isFinite(st.count) ? st.count : 0
   const recallLimit = Number.isFinite(conf.dailyLimit) ? conf.dailyLimit : 3
-  // 找话题的三道闸：日额度、当天静音、说完没人接超时（到点返回 mute 让调用方记账）。
-  const gaveUp = st.awaiting === true
-    && at - (Number.isFinite(st.awaitingAt) ? st.awaitingAt : 0) > IDLE_SILENCE_MS
+  // 找话题的两道闸：日额度 + 两次发言最小间隔。
   const chatUsed = st.chatDay === day && Number.isFinite(st.chatCount) ? st.chatCount : 0
   const chatLimit = Number.isFinite(conf.chatDailyLimit) ? conf.chatDailyLimit : 2
 
@@ -386,8 +357,7 @@ export function decideIdle({ ring, state, config, now, since }) {
     return { kind: 'missed', entry: last, reason: pendingHit ? 'missed' : 'catch-up', catchUp }
   }
 
-  // ── 分支二：找话题。三道闸挡住时返回 none；gave-up 顺带让调用方记静音。 ──
-  if (gaveUp) return { kind: 'none', reason: 'gave-up', mute: true }
+  // ── 分支二：找话题。日额度和冷却挡住时返回 none。 ──
 
   // chain 的第二步：补回发过（armed）且过了 chatMinutes 还没人接。
   // 豁免 cooldown（它不是一次新的主动决定，是同一条链的后半段）和 already
@@ -396,7 +366,6 @@ export function decideIdle({ ring, state, config, now, since }) {
     && at - (Number.isFinite(st.armedAt) ? st.armedAt : 0)
       >= (Number.isFinite(conf.chatMinutes) ? conf.chatMinutes : 15) * 60_000
   if (chainHit) {
-    if (st.muted === day) return { kind: 'none', reason: 'muted' }
     if (chatUsed >= chatLimit) return { kind: 'none', reason: 'chat-daily-limit' }
     return { kind: 'chat', entry: st.armedEntry ?? last, reason: 'chain', catchUp: false }
   }
@@ -404,7 +373,6 @@ export function decideIdle({ ring, state, config, now, since }) {
   // 模式 chat：同样的触发器（被拦的那条没人接），动作换成找话题。
   if (mode === 'chat' && missedHit) {
     if (already) return { kind: 'none', reason: 'already' }
-    if (st.muted === day) return { kind: 'none', reason: 'muted' }
     if (chatUsed >= chatLimit) return { kind: 'none', reason: 'chat-daily-limit' }
     if (cooling) return { kind: 'none', reason: 'cooldown' }
     return { kind: 'chat', entry: last, reason: 'idle', catchUp }
@@ -533,7 +501,7 @@ export function isIdleSilence(text) {
  * 这一轮是否还在冷场判词窗口里（`isIdleLabel` 的判据，纯读，不改状态）。
  *
  * 窗口由 `noteColdTurn()` 开、`noteInbound()` 关，`IDLE_LABEL_MS` 兜底。
- * 和 `awaiting` 完全解耦：手动触发不置 `awaiting`，但照样进这个窗口。
+ * 手动触发和自动触发走同一个落点，两者都进这个窗口。
  */
 export function isLabelWindow(state, now = Date.now()) {
   if (state === null || typeof state !== 'object') return false
