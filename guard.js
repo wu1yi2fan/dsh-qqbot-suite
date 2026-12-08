@@ -35,11 +35,13 @@ export const inject = ['qqbotSuite', 'tools']
 // 群聊放行清单的默认值住 config.js（设置页要拿它做默认展示），这里只认配置。
 const FALLBACK_GROUP_TOOLS = DEFAULT_GROUP_TOOLS
 /**
- * 模式 2（`image.mode = 'agent'`）额外放行的读图工具。
+ * 模式 2（`image.mode = 'agent'`）配套的读图工具名。
  *
- * 它在 `@deepseek-ai/dsh-tool-fs` 里注册，名字固定。只在 agent 模式放行：
- * 另外两种模式下图片根本不会到 agent 手上，放开只会多一条能读本地任意图片的路径。
- * 不判断模型是否支持看图——read_image 自己会按模型路由拒绝。
+ * `read_image` 在 `@deepseek-ai/dsh-tool-fs` 里注册，`qqbot_describe_image` 是官方
+ * 0.5.6 的视觉理解工具。两者的放行不再由本文件在运行时隐式追加——保存流程会把
+ * 它们**显式写进** `guard.allow`（见 config.js 的 `materializeGroupAllow`），
+ * 设置页清单里看得见。这里只保留名字：群聊白名单判断和 image-read 日志用。
+ * 只在 agent 模式有意义：另外两种模式下图片根本不会到 agent 手上。
  */
 const GROUP_IMAGE_TOOL = 'read_image'
 const GROUP_DENY_REASON = T['guard.deny']
@@ -111,29 +113,27 @@ export function markGroupAgent(agent) {
 }
 
 /**
- * 群聊白名单（设置页的 `guard.allow` + 图片模式）。
+ * 群聊白名单 = 设置页的 `guard.allow`，原样生效。
  *
+ * 跟组件/模式联动的条目（read_image / qqbot_describe_image / qqbot_bot_profile）
+ * 由保存流程显式写进清单（config.js 的 `materializeGroupAllow`），这里**不做任何
+ * 隐式追加**——否则「清空清单」永远清不干净，页面展示的清单也不是真实生效的。
  * 不传 `allow` 时用 `DEFAULT_GROUP_TOOLS`（测试和旧调用方用）；显式传空数组
- * 就是「群里什么工具都不给」，不再退回默认——否则用户清空清单永远清不干净。
- * 模式只影响是否追加 `read_image`：其余工具一律拒绝，所以 agent 模式不会因为
- * 「能读图」顺带拿到读写文件的能力。
+ * 就是「群里什么工具都不给」。
  */
-export function groupAllowedTools(imageMode, allow) {
-  const list = Array.isArray(allow) ? allow : FALLBACK_GROUP_TOOLS
-  const allowed = new Set(list)
-  if (imageMode === 'agent') allowed.add(GROUP_IMAGE_TOOL)
-  return allowed
+export function groupAllowedTools(allow) {
+  return new Set(Array.isArray(allow) ? allow : FALLBACK_GROUP_TOOLS)
 }
 
 /**
  * 群聊 agent 的工具白名单判断：返回拒绝理由，或 undefined（放行）。
  * 非群聊 agent 一律放行——判定只看「这个 agent 是不是在群里说过话」。
  */
-export function groupDenyReason(agent, toolName, imageMode = 'placeholder', allow) {
+export function groupDenyReason(agent, toolName, allow) {
   if (agent === null || typeof agent !== 'object') return undefined
   if (!groupAgents().has(agent)) return undefined
   if (typeof toolName !== 'string' || toolName === '') return undefined
-  if (groupAllowedTools(imageMode, allow).has(toolName)) return undefined
+  if (groupAllowedTools(allow).has(toolName)) return undefined
   return GROUP_DENY_REASON
 }
 
@@ -215,7 +215,7 @@ export function apply(ctx) {
       allow,
       managed: managedWorkspaces(workspace, extras),
       imageMode,
-      groupTools: [...groupAllowedTools(imageMode, allow)],
+      groupTools: [...groupAllowedTools(allow)],
     }
   }
 
@@ -251,12 +251,13 @@ export function apply(ctx) {
         // 先挡文件读写：tool-fs 是 scope-local，restrict 管不到（群和私聊都要挡）。
         const fsDenied = qqFsDenyReason(exec?.agent, exec?.name)
         if (fsDenied !== undefined) return fsDenied
-        // 群聊白名单每次调用都读当前配置：设置页切模式、改清单后立刻生效，不用重建会话。
+        // 群聊白名单每次调用都读当前配置：设置页改清单后立刻生效，不用重建会话。
+        // 自动条目（read_image 等）由保存流程写进 allow，这里不做模式判断——
+        // 切图片模式要等下一次保存才进清单，这是「清单即真相」的代价，页面文案已说明。
         const now = suite.current()
-        const mode = now?.image?.mode ?? 'placeholder'
         // undefined 交给 groupDenyReason 退默认；空数组是「真的什么都不放」。
         const allow = Array.isArray(now?.guard?.allow) ? now.guard.allow : undefined
-        const reason = groupDenyReason(exec?.agent, exec?.name, mode, allow)
+        const reason = groupDenyReason(exec?.agent, exec?.name, allow)
         // 拒绝语也走设置页的提示词覆盖（复用 qqbotSuite.copy，不另开配置通道）。
         const denied = reason === undefined
           ? undefined

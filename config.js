@@ -260,14 +260,69 @@ export function findOutOfRange(input) {
 }
 
 /**
- * 群聊默认放行的工具。
+ * 群聊放行清单的**基础**默认值。
  *
  * 群聊走的是白名单（不在清单里的一律拒绝），所以这份清单就是「群里的 agent 能干什么」。
- * `read_image` 不在这里：它跟着图片模式走（`image.mode = agent` 时自动追加），
- * 单独列出来会让「切模式」和「改清单」互相打脸。
- * 设置页可以整份替换；填成空 = 群里什么工具都不给。
+ * 只放基础条目：跟组件/模式联动的工具由保存流程**显式写进** `guard.allow`
+ * （见 `AUTO_GROUP_TOOLS` / `materializeGroupAllow`）——清单与实际生效保持一致，
+ * 用户在设置页看到的清单就是全部，不再有运行时隐式追加的暗格。
+ * 设置页可以整份替换；没有自动条件时填成空 = 群里什么工具都不给。
  */
-export const DEFAULT_GROUP_TOOLS = ['qqbot_bot_profile', 'web_search']
+export const DEFAULT_GROUP_TOOLS = ['web_search']
+
+/**
+ * 自动条目的固定名单。这三个名字不归用户手工维护：
+ *   - `read_image`、`qqbot_describe_image` 跟图片模式走（`image.mode = 'agent'` 时才有意义，
+ *     其它档位下图片根本不会到 agent 手上）；
+ *   - `qqbot_bot_profile` 跟 self 子组件走（组件停用时工具根本不存在，白名单里有也没用）。
+ * 保存（index.js 的 save）和启动（apply 的内存物化）都会按当前状态重算这三个名字：
+ * 条件满足 → 写进清单（页面可见）；条件消失 → 从清单移除；用户自己填的条目永远不动。
+ */
+export const AUTO_GROUP_TOOLS = ['read_image', 'qqbot_describe_image', 'qqbot_bot_profile']
+
+/**
+ * 计算当前应该自动写进群聊放行清单的条目。
+ *
+ * `qqbot_describe_image` 与 `read_image` 同条件（agent 档）：官方视觉理解开着时它才存在，
+ * 关着时条目空转无害；群里能不能看图还取决于图片档位（placeholder/ignore 下没图可看）。
+ * `selfActive` 由调用方传入（index.js 里是 `isSelfActive()`）——启动时 self 子插件的
+ * apply 可能排在套件之后，这个值只保证「保存时正确」，启动物化是尽力而为。
+ *
+ * @param imageMode - 图片模式（'agent' / 'placeholder' / 'ignore'）。
+ * @param selfActive - self 子组件是否启用。
+ * @returns 应当自动写入的条目（顺序固定，便于页面展示稳定）。
+ */
+export function autoGroupTools(imageMode, selfActive) {
+  const auto = []
+  if (imageMode === 'agent') auto.push('read_image', 'qqbot_describe_image')
+  if (selfActive === true) auto.push('qqbot_bot_profile')
+  return auto
+}
+
+/**
+ * 把自动条目物化进群聊放行清单（纯函数）。
+ *
+ * 清单 = 用户条目 ∪ 当前自动条目：先剔掉旧名单里的自动条目（不管是谁写进去的），
+ * 再按「用户条目在前、自动条目在后」合并去重（忽略大小写，与受管目录的口径一致）。
+ * 结果里没有暗格——设置页展示的每一行都是真实生效的。
+ *
+ * @param allow - 现有清单（可能 undefined / 含旧自动条目）。
+ * @param auto - `autoGroupTools` 的结果。
+ * @returns 物化后的清单（数组）。
+ */
+export function materializeGroupAllow(allow, auto) {
+  const base = Array.isArray(allow)
+    ? allow.filter((name) => !AUTO_GROUP_TOOLS.includes(String(name).trim()))
+    : []
+  const merged = []
+  for (const name of [...base, ...auto]) {
+    const key = String(name).trim()
+    if (key !== '' && !merged.some((existing) => existing.toLowerCase() === key.toLowerCase())) {
+      merged.push(key)
+    }
+  }
+  return merged
+}
 
 export const DEFAULT_CONFIG = {
   mode: 'keywords',

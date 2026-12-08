@@ -111,7 +111,7 @@ dsh plugin --profile web add github:wu1yi2fan/dsh-qqbot-suite
 | Node.js | 22 |
 
 - 官方 `@tencent-connect/dsh-qqbot` 0.5.6 自身声明的适配范围是 DSH 0.2.0-rc.2；本套件要求 `dsh >= 0.2.2-rc.1`。其它版本组合未测试，遇到问题请先核对版本。
-- `image.mode: agent` 需要 agent 有读图手段，二选一：挂 `@deepseek-ai/dsh-tool-fs` 提供 `read_image`（主模型直接看图）；或开启官方 0.5.6 设置页的「视觉理解」（`qqbot_describe_image`，走独立配置的视觉模型，输出描述文本）。缺任何一种时的表现：正文里有 `Image: <本地路径>`，但 agent 打不开它。**群聊里用官方视觉理解时，要把 `qqbot_describe_image` 加进套件的「群聊放行清单」**——群工具闸门按白名单放行，官方新工具默认不在清单里；私聊不受此限。`placeholder` / `ignore` 档位下图片不落盘、正文没有路径，官方视觉理解在群里开了也无图可看。
+- `image.mode: agent` 需要 agent 有读图手段，二选一：挂 `@deepseek-ai/dsh-tool-fs` 提供 `read_image`（主模型直接看图）；或开启官方 0.5.6 设置页的「视觉理解」（`qqbot_describe_image`，走独立配置的视觉模型，输出描述文本）。缺任何一种时的表现：正文里有 `Image: <本地路径>`，但 agent 打不开它。**群聊放行清单由保存流程自动维护**：图片模式为 agent 时自动写入 `read_image` 与 `qqbot_describe_image`，机器人资料组件启用时写入 `qqbot_bot_profile`，条目直接显示在设置页清单里，切走对应状态后自动移除；私聊不受白名单限制。`placeholder` / `ignore` 档位下图片不落盘、正文没有路径，官方视觉理解在群里开了也无图可看。
 - 冷场补话的回复按**主动消息**投递（消息来源对齐官方 `dsh-schedule` 的 scheduled 回合，官方 0.5.6 的回合归属会主动推送到群）；需要在 QQ 开放平台给机器人开通主动消息权限，否则补话在 agent 里说完了、群里看不见。
 - 冷场补话与官方闲置回收的时序：官方 `sessionIdleTimeout` 默认 30 分钟回收会话，套件的冷却默认盖过它；也可以在官方设置里把 `sessionIdleTimeout` 设为 `0`（0.5.6 起支持关闭回收），冷场触发时按需重建会话。
 - 冷场「先看图」例外段与沉默协议挂在宿主的 `system-prompt/assemble` waterfall 上——这是宿主文档标注的不推荐扩展点（官方推荐 `ctx.systemPrompt.section()`），当前宿主仍支持；宿主未来移除 waterfall 时该功能会失效，升级宿主需重验。

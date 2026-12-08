@@ -33,12 +33,14 @@ import {
   debugLogPathOf,
   findOutOfRange,
   historyLogPathOf,
+  autoGroupTools,
   idleRecentPathOf,
   imageIndexPathOf,
   loadConfig,
   logsDirOf,
   managedWorkspaces,
   mediaDirOf,
+  materializeGroupAllow,
   missesPathOf,
   normalizeConfig,
   patchPathOf,
@@ -1494,6 +1496,14 @@ function createSuite(ctx, rawConfig) {
     idleRecent: '',
   }
   let config = loadConfig(rawConfig ?? {}, paths)
+  // 迁移 + 展现：老配置里没有自动条目（旧版 read_image 是运行时隐式追加的，页面上看不到）。
+  // 这里在**内存里**物化一次，设置页立刻展示真实生效清单；落盘交给下一次保存
+  // （materializeGroupAllow 幂等，重复物化无害）。self 子插件的 apply 可能排在套件
+  // 之后，启动时的 selfActive 只能尽力而为——以保存时的重算为准。
+  config.guard.allow = materializeGroupAllow(
+    config.guard.allow,
+    autoGroupTools(config.image.mode, isSelfActive()),
+  )
   applyLogPaths(paths, rawConfig)
   const listeners = new Set()
   const runtime = {
@@ -2377,6 +2387,15 @@ function createSuite(ctx, rawConfig) {
       // 官方实现（它对自己的条目结构负责）。套件只经 loader 读配置值做展示与
       // guard 判定（见 gate.js 的 officialQqbotFacts / noteOfficialCwd）。
 
+      // 自动条目**显式写进清单**：清单 = 用户条目 ∪ 当前该有的自动条目（agent 档
+      // → read_image + qqbot_describe_image；self 组件启用 → qqbot_bot_profile）。
+      // 模式切走 / 组件关闭时自动条目随之移除，用户自己填的条目永远不动——
+      // 页面展示的清单就是真实生效的，没有运行时暗格（见 config.js materializeGroupAllow）。
+      next.guard.allow = materializeGroupAllow(
+        next.guard.allow,
+        autoGroupTools(next.image.mode, isSelfActive()),
+      )
+
       writeConfig(paths.settings, next)
       config = next
       // 日志路径不跟工作区走，保存时不用重算。
@@ -2443,9 +2462,10 @@ function createSuite(ctx, rawConfig) {
           defaultWorkspace: process.cwd().replace(/\\/g, '/'),
           extras: [...config.guard.extras],
           deny: [...config.guard.deny],
-          // 群聊放行清单（用户配的）+ 实际生效清单（自动追加 read_image）。
+          // 群聊放行清单（含保存时物化的自动条目）+ 实际生效清单（应与 allow 一致，
+          // 列出来是给页面做一致性对照的）。
           allow: [...config.guard.allow],
-          groupTools: [...groupAllowedTools(config.image.mode, config.guard.allow)],
+          groupTools: [...groupAllowedTools(config.guard.allow)],
           // 上次建会话时 deny 挂上了哪些、哪几个没成（名字写错时唯一看得见的地方）。
           denyResult: runtime.denyResult,
           managed,

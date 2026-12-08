@@ -2396,7 +2396,7 @@ window.__ModuleLoader__.load({
             ? '不接收图片消息，Agent也不知道有人发送了图片。如果是一条文字+图片的消息，Agent会看到文字+占位符。'
             : imageMode === 'placeholder'
               ? '消息正文只保留 [图片×N（已过滤，看不到内容）] 的占位符，Agent 只知道前面发了图片，但看不到图。'
-              : '接收到图片后，将图片路径加入消息中，让 Agent 自己查看。',
+              : '按官方插件模式处理。如果在官方插件页设置了交给第三方模型读图，则交由第三方模型读取。',
           control: h(MenuSelect, {
             id: 'qs-image-mode',
             value: imageMode,
@@ -3010,7 +3010,7 @@ window.__ModuleLoader__.load({
           stacked: true,
           title: '额外受管目录',
           star: true,
-          desc: '每行一个；机器人工作区本身会自动算进去，不用重复填。同样要 /new 后新会话才认。',
+          desc: '管理Agent还能操作哪些目录。\n注意，包括所有行为！官方插件中的「额外允许发送的目录」只是允许Agent发送文件。\n每行一个；机器人工作区本身会自动算进去，不用重复填。同样要 /new 后新会话才认。',
           children: h('textarea', {
             id: 'qs-extras',
             className: 'qs-textarea',
@@ -3053,8 +3053,9 @@ window.__ModuleLoader__.load({
           title: '群聊允许使用的工具',
           desc: [
             '每行一个，白名单——不在清单里的工具在群里一律拒绝（空 = 群里什么工具都不给）。',
-            '图片模式为 agent 时会自动追加 read_image，不用手填。',
-            '这次保存后立即生效，不用 /new；只影响群聊，私聊不受影响。',
+            '跟状态联动的条目由保存自动维护、直接写进清单：图片模式为 agent 时写入 read_image 和 qqbot_describe_image，',
+            '机器人资料组件启用时写入 qqbot_bot_profile；切走后自动移除，自己填的条目永远保留。',
+            '想删自动条目先切走对应状态再保存。这次保存后立即生效，不用 /new；只影响群聊，私聊不受影响。',
           ].join(''),
           children: [
             h('textarea', {
@@ -3063,7 +3064,7 @@ window.__ModuleLoader__.load({
               className: 'qs-textarea qs-textarea-mono',
               value: allow,
               spellCheck: false,
-              placeholder: 'qqbot_bot_profile\nweb_search',
+              placeholder: 'web_search',
               onChange: (event) => setAllow(event.target.value),
             }),
             h('span', {
