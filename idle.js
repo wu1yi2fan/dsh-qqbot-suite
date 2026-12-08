@@ -415,15 +415,84 @@ export function ownBlockFor(entries, options = {}) {
 }
 
 /**
+ * 冷场提示词的「主指令」一半（2026-12-02 拆分，用户定的口径）：
+ * 「这次要你干什么」那句，**进正文**。护栏另一半（别复读 / 别客服腔 / 可沉默 / 禁占位）
+ * 在 `idleGuardBlock`：main 侧没有注入通道，护栏恒拼在正文末尾；beta 的 hybrid / inject
+ * 档把它随注入通道走。两个函数与 beta 同名同构，将来整目录同步时无缝衔接。
+ * @param {'missed'|'chat'|'chain'} kind 冷场类型。
+ */
+export function idleCoreBlock(kind) {
+  if (kind === 'missed') return T['idle.missed']
+  if (kind === 'chain') return T['idle.chat.chain']
+  // 「你是群里的一个人…」那句已删（2026-12-02 用户定）：角色定位由人设负责，
+  // 主指令只剩「这次要你干什么」。
+  return T['idle.chat.continue']
+}
+
+/**
+ * 冷场提示词的「护栏」一半：防复读 / 防客服腔 / 可沉默 / 禁占位。
+ * 这些是踩坑换来的禁令（见各条目的 caution），约束的是「怎么说」。
+ */
+export function idleGuardBlock(kind) {
+  if (kind === 'missed') return T['idle.missed.placeholder']
+  return [
+    T['idle.chat.norepeat'],
+    T['idle.chat.tone'],
+    T['idle.chat.silent'],
+    T['idle.chat.placeholder'],
+  ].join('\n')
+}
+
+/**
+ * `{now}` 槽位的值：星期 + 时分（如「周三 14:43」）。
+ * history.js 的 `clockOf` 只有纯 HH:MM；找话题要模型知道「现在大概什么点」
+ * 才能抛应景的话题（晚上聊午饭就怪了），所以带上星期。
+ */
+const WEEK_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+export function nowSlotText(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${WEEK_LABELS[d.getDay()]} ${hh}:${mm}`
+}
+
+/**
+ * 冷场正文的槽位值表：给 `prompts.js: fillSlots` 用。
+ * `minutes` 与 body 函数同口径钳到 ≥1；调用方（gate.js: fireIdle）按类型传
+ * `idle.minutes`（chat）或 `idle.chatMinutes`（chain）。
+ */
+export function idleSlotVars(minutes, now = new Date()) {
+  return {
+    minutes: String(Math.max(1, Math.round(Number.isFinite(minutes) ? minutes : 0))),
+    now: nowSlotText(now),
+  }
+}
+
+/**
  * 方案 A 的正文：把被拦下的那条按官方入站格式重新交给 agent。
  *
+ * 正文是「叙事式」场景说明，不是给 agent 贴「这是一次补回」的机制标签：
+ *   [系统事件：群内已安静 {minutes} 分钟]
+ *   最后一条消息是：
+ *   [昵称 (openid)] 正文
+ *   （那条消息自己的图，如果有）
+ *   之后群里一直没人接话。
+ *   <主指令：看这段时间的话题决定说不说>
+ * 三句场景文案登记在 prompts.js（idle.missed.anchor / .lead / .gap），
+ * 锚点句带 {minutes} 槽位，填值在 gate.js 的 fillSlots（覆盖替换之后）。
+ *
  * `[昵称 (openid)] 正文` 这个前缀不能改：guard 靠它认群聊会话，看门狗也靠它配对。
+ * 它前面加了引导句后不再位于全文开头——两处判定都不要求它在开头：
+ * guard 看的是 `[Current message]` 之后那段，看门狗用子串包含（见 gate.js:401）。
  * 后面不加 `(@you)`——那条消息本来就没点名，补一个反而会误导它。
  *
  * `options.imageBlock`（2026-11-09 加）：那条消息自己的图片路径（`Image: <路径>`）。
  * 必须给：被拦下的图当时没进官方正文，补回时正文只剩历史环里的 `[图片×1]`，
  * agent 手里没有任何路径，只能猜——实测它猜的结果是一句「不接」直接发进群。
- * 位置在正文之后、那句提示之前：前缀和看门狗配对都不受影响。
+ * 位置在消息本体之后、场景句之前：前缀和看门狗配对都不受影响。
+ *
+ * `options.guardBlock`（2026-12-02 加）：护栏句（禁占位那句）。main 侧恒传
+ * `idleGuardBlock('missed')` 拼进正文（本树没有注入通道）。
  */
 export function missedBody(entry, historyBlock = '', options = {}) {
   const name = typeof entry?.name === 'string' && entry.name !== '' ? entry.name : '某人'
@@ -432,13 +501,16 @@ export function missedBody(entry, historyBlock = '', options = {}) {
   const body = typeof entry?.text === 'string' ? entry.text : ''
   const head = typeof historyBlock === 'string' && historyBlock !== '' ? historyBlock.trimEnd() : ''
   const imageBlock = typeof options?.imageBlock === 'string' ? options.imageBlock.trim() : ''
+  const guardBlock = typeof options?.guardBlock === 'string' ? options.guardBlock.trim() : ''
   return [
-    ...(head === '' ? [] : [head]),
+    ...(head === '' ? [] : [head, '']),
+    T['idle.missed.anchor'],
+    T['idle.missed.lead'],
     `${tag} ${body}`,
-    ...(imageBlock === '' ? [] : ['', imageBlock]),
-    '',
-    T['idle.missed'],
-    T['idle.missed.placeholder'],
+    ...(imageBlock === '' ? [] : [imageBlock, '']),
+    T['idle.missed.gap'],
+    idleCoreBlock('missed'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 
@@ -517,34 +589,32 @@ export function isLabelWindow(state, now = Date.now()) {
  *   2. 说什么、说不说由它定（空输出 = 什么都不发，官方链路本来就这么处理）；
  *   3. 禁止输出「（沉默）」这类占位——它们会被当成正文真的发进群里。
  *
- * `options.imageBlock`（2026-11-25 加）：最后那条消息自己的图片路径。
- * 找话题的正文只引用了它的文字，纯图片消息就只剩 `[图片×1]`——实测同一个群
- * 有图时回「这系列居然还能续上」，没图时回「不接」或聊到别处去（见 dev/changes）。
- * 只在 `chatBody` 给，`chainBody` 不给：链式第二步的 entry 就是补回那条，图刚给过。
+ * `options.imageBlock`：最后那条消息自己的图片路径。2026-12-02 起两树的 gate 侧都
+ * 只给补回（missed）传图——找话题不再回应那条消息，带图路径与「别提前面发言」的
+ * 主指令打架（原「没图会回不接」是「要接话头」语境下的结论，不再成立）。
+ * body 函数仍接受该参数，插在锚点行之后、主指令之前。
+ *
+ * `options.guardBlock`（2026-12-02 加）：护栏句。main 侧恒传
+ * `idleGuardBlock(kind)` 拼在主指令之后（本树没有注入通道）。
  */
 export function chatBody(options = {}) {
   const minutes = Number.isFinite(options.minutes) ? Math.max(1, Math.round(options.minutes)) : 0
-  const entry = options.entry !== null && typeof options.entry === 'object' ? options.entry : {}
-  const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : '某人'
-  const text = String(entry.text ?? '').slice(0, 120)
   const historyBlock = typeof options.historyBlock === 'string' ? options.historyBlock : ''
   // 找话题轮的「你最近说过的话」边界块：由调用方（gate.js: fireIdle）拆好给进来。
   const ownBlock = typeof options.ownBlock === 'string' ? options.ownBlock : ''
   const imageBlock = typeof options.imageBlock === 'string' ? options.imageBlock.trim() : ''
-  const when = minutes > 0 ? `群里已经安静了 ${minutes} 分钟` : '群里安静下来了'
-  const tail = text === '' ? '' : `，最后一条是「${name}」在 ${clockOf(entry.at)} 说的：「${text}」`
+  const guardBlock = typeof options.guardBlock === 'string' ? options.guardBlock.trim() : ''
+  // 锚点行保持带 {minutes} 槽位的模板原文：覆盖替换（copy）发生在 gate.js，
+  // 提前填好分钟数会让设置页的覆盖永远匹配不上。渲染时 fillSlots 统一填值。
+  const anchor = minutes > 0 ? T['idle.chat.anchor'] : '[系统事件：群里安静下来了]'
   return [
     ...(historyBlock === '' ? [] : [historyBlock, '']),
     ...(ownBlock === '' ? [] : [ownBlock, '']),
-    `（${when}${tail}。）`,
+    anchor,
     '',
     ...(imageBlock === '' ? [] : [imageBlock, '']),
-    T['idle.chat'],
-    T['idle.chat.norepeat'],
-    T['idle.chat.continue'],
-    T['idle.chat.tone'],
-    T['idle.chat.silent'],
-    T['idle.chat.placeholder'],
+    idleCoreBlock('chat'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 
@@ -554,27 +624,25 @@ export function chatBody(options = {}) {
  *
  * 和 `chatBody` 的差别：这不是「群冷场了」的场景说明，而是「你刚才接的话没人理」的
  * 交底。锚点消息用武装时的快照（armedEntry），不管 agent 当时补回后说了话没有。
+ * 也不给图：它的 entry 就是补回那条，图刚给过（2026-11-25 查日志 16:52 那轮）。
+ *
+ * 2026-12-02：锚点行改槽位模板、删掉对那个话头的引用；主指令进正文，
+ * 护栏句经 `options.guardBlock` 拼在主指令之后。
  */
 export function chainBody(options = {}) {
   const minutes = Number.isFinite(options.minutes) ? Math.max(1, Math.round(options.minutes)) : 0
-  const entry = options.entry !== null && typeof options.entry === 'object' ? options.entry : {}
-  const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : '某人'
-  const text = String(entry.text ?? '').slice(0, 120)
   const historyBlock = typeof options.historyBlock === 'string' ? options.historyBlock : ''
   // 链式第二步也拆：它刚接过话头，更需要看到「哪些已经说过」。
   const ownBlock = typeof options.ownBlock === 'string' ? options.ownBlock : ''
-  const when = minutes > 0 ? `接完那个话头已经过了 ${minutes} 分钟` : '接完那个话头已经有一会儿'
-  const tail = text === '' ? '' : `，那个话头是「${name}」说的：「${text}」`
+  const guardBlock = typeof options.guardBlock === 'string' ? options.guardBlock.trim() : ''
+  const anchor = minutes > 0 ? T['idle.chain.anchor'] : '[系统事件：接完那个话头已经有一会儿，一直没人接]'
   return [
     ...(historyBlock === '' ? [] : [historyBlock, '']),
     ...(ownBlock === '' ? [] : [ownBlock, '']),
-    `（${when}${tail}，一直没人接。）`,
+    anchor,
     '',
-    T['idle.chat.chain'],
-    T['idle.chat.norepeat'],
-    T['idle.chat.tone'],
-    T['idle.chat.silent'],
-    T['idle.chat.placeholder'],
+    idleCoreBlock('chain'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 

@@ -18,7 +18,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_CONFIG, IMAGE_MODES, REPLY_FORMATS, dshHomeOf } from './config.js'
-import { PROMPT_TEXT as T } from './prompts.js'
+import { PROMPT_TEXT as T, fillSlots } from './prompts.js'
 import { HistoryRing, botEntry, entryFromMessage, isForwardText, toSdkEntries } from './history.js'
 import {
   imageLabel,
@@ -48,6 +48,8 @@ import {
   markColdStart,
   missedBody,
   ownBlockFor,
+  idleGuardBlock,
+  idleSlotVars,
 } from './idle.js'
 // 造官方 user 消息（和套件本体共用 host.js 的锚点解析，不各写一份）。
 import { setHostLlm, userMessageOf } from './host.js'
@@ -1994,16 +1996,32 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   // 它既看不到内容也没法 read_image，实测补回会输出一句「不接」，找话题则聊到别处去。
   // chain 第二步刻意不给：它的 entry 就是补回那条，图刚给过，再给会退化成重复描述
   // 同一张图（2026-11-25 查日志 16:21 补回 vs 16:52 链式第二步，后者换角度是更好的结果）。
-  const imageBlock = decision.kind === 'missed' || decision.kind === 'chat'
-    ? idleImageBlock(target, groupId, entry, decision.kind === 'chat' ? 'idle-chat' : 'idle-recall')
+  // 补回（missed）把那条消息自己的图一起给：被拦下的图没进过官方正文，只凭
+  // `[图片×1]` 它既看不到内容也没法 read_image，实测补回会输出一句「不接」。
+  // 2026-12-02 收窄：找话题（chat）不再给图——它已不回应那条消息，带图路径反而
+  // 和「别提前面发言」的主指令打架；chain 第二步也不给：它的 entry 就是补回那条，
+  // 图刚给过（2026-11-25 查日志 16:52 那轮）。
+  const imageBlock = decision.kind === 'missed'
+    ? idleImageBlock(target, groupId, entry, 'idle-recall')
     : ''
+  // 2026-12-02 拆分（与 beta 同构）：正文 = 锚点行 + 主指令，护栏句（防复读 /
+  // 防客服腔 / 可沉默 / 禁占位）拼在主指令之后——本树没有注入通道，护栏恒在正文。
+  const idleKind = decision.reason === 'chain' ? 'chain' : decision.kind
+  const idleMinutes = decision.reason === 'chain' ? target.idle?.chatMinutes : target.idle.minutes
+  const guardBlock = idleGuardBlock(idleKind)
   const body = decision.kind === 'missed'
-    ? missedBody(entry, historyBlock, { imageBlock })
+    ? missedBody(entry, historyBlock, { imageBlock, guardBlock })
     : decision.reason === 'chain'
-      ? chainBody({ minutes: target.idle?.chatMinutes, entry, historyBlock, ownBlock })
-      : chatBody({ minutes: target.idle.minutes, entry, historyBlock, ownBlock, imageBlock })
-  // 设置页「Prompt 设置」的覆盖：historyBlock / imageBlock 都已拼进 body，一次替换全带走。
-  const text = typeof target.suite?.copy === 'function' ? target.suite.copy(body) : body
+      ? chainBody({ minutes: idleMinutes, entry, historyBlock, ownBlock, guardBlock })
+      : chatBody({ minutes: idleMinutes, entry, historyBlock, ownBlock, imageBlock, guardBlock })
+  // 设置页「Prompt 设置」的覆盖 + 槽位填值（顺序不能反）：copy 先按「带槽位的静态
+  // 模板」做子串替换，fillSlots 再把 {minutes}/{now} 填成实际值——先填槽的话模板
+  // 里的槽位没了，覆盖永远匹配不上（见 prompts.js: fillSlots 的注释）。
+  const slotVars = idleSlotVars(idleMinutes, now)
+  const text = fillSlots(
+    typeof target.suite?.copy === 'function' ? target.suite.copy(body) : body,
+    slotVars,
+  )
   // 打标记要在 followup 之前：这一轮的 `system-prompt/assemble` 紧接着就会跑，
   // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
   markColdStart(agent)

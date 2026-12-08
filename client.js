@@ -1925,7 +1925,10 @@ window.__ModuleLoader__.load({
             }),
             ...(promptPicked?.caution === true
               ? [h('p', { className: 'qs-desc qs-caution', style: { display: 'block', margin: '8px 0 0' } },
-                '谨慎修改：该提示词用于防范具体事故（防注入、占位符发进群、图片判定的档位），修改提示词会影响防范效果。')]
+                // 槽位模板条目有自己的针对性提醒（{minutes}/{now} 别删），覆盖通用文案。
+                typeof promptPicked?.cautionNote === 'string' && promptPicked.cautionNote !== ''
+                  ? promptPicked.cautionNote
+                  : '谨慎修改：该提示词用于防范具体事故（防注入、占位符发进群、图片判定的档位），修改提示词会影响防范效果。')]
               : []),
             h('div', { className: 'qs-prompt-actions' },
               h(ActionButton, {
@@ -1966,7 +1969,6 @@ window.__ModuleLoader__.load({
               h('li', null, '[昵称 (openid)] 正文前缀 —— 看门狗靠它配对、工具权限靠它认群聊会话；'),
               h('li', null, 'Image: <路径> 行前缀 —— 图片保护的引用识别只认这个写法；'),
               h('li', null, '[图片×N]、[图片×N（已过滤，看不到内容）] —— 判词规则和回归测试都按它匹配；'),
-              h('li', null, '（群里已经安静了 N 分钟…） —— 带分钟数和上一条原文；'),
               h('li', null, '【判断对象】这类小节标题、只输出一个词：YES 或 NO —— 输出协议，改了模型就不按格式答。')))
         )
       )
