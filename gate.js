@@ -52,7 +52,10 @@ import {
   idleSlotVars,
 } from './idle.js'
 // 造官方 user 消息（和套件本体共用 host.js 的锚点解析，不各写一份）。
-import { setHostLlm, userMessageOf } from './host.js'
+// 语义判断用 user 来源；冷场补话必须用 schedule 来源——0.5.6 的回合归属
+// （turn-origin.js）只把 schedule/internal 回合主动推到群，user 来源的
+// 补话会被当成 external 在默认策略下丢弃（见 ./host.js 的注释）。
+import { setHostLlm, userMessageOf, scheduledMessageOf } from './host.js'
 
 export const name = 'qqbot-suite-gate'
 export const inject = ['qqbotSuite']
@@ -1792,11 +1795,18 @@ function noteWorkspaceOf(target, manager) {
 }
 
 /**
- * 给**已导入**的会话模块挂捕获钩子（同步、幂等），两条安装路径共用这一份。
+ * 给**已导入**的会话模块挂捕获钩子（同步、幂等）。
  *
- * 不是「改它的行为」，只是在官方建会话 / 取会话时留一个引用：冷场触发时拿它
- * 重建被回收的 record（`getOrCreate` 自己会 resume，顺带更新 replyTarget 和
+ * 不是「改它的行为」，只是在官方取会话时留一个引用：冷场触发时拿它重建被
+ * 回收的 record（`getOrCreate` 自己会 resume，顺带更新 replyTarget 和
  * lastActivity——后者正好让会话不被立刻再回收一次）。
+ *
+ * 0.5.6 起只有这一条捕获路径：上游构造函数不再调
+ * `registerScopePromptInjection()`（群提示词注入改走 prompt/install.js 的
+ * service.section），构造函数里也没有任何可挂的原型方法调用——「进程一起来
+ * 就有值」的构造期捕获不存在了。代价是一个边角：冷启动后群里每一条消息都被
+ * 闸门判成不回时，没人走到 getOrCreate，manager 一直是 null，冷场判定命中
+ * （kind: 'missed'）也只能记 no-session-manager 跳过；任何一条消息放行后自愈。
  *
  * @returns 1 = 打上（或早就打上），0 = 这个模块的结构不认识
  */
@@ -1807,41 +1817,9 @@ function patchSessionModule(mod, logger) {
   // 所以补丁还在；闭包里的 active() 每次都读全局 state，不用重打。
   if (proto.__dshSuiteSessionHook === true) return 1
 
-  // ── 构造期捕获（主路径）──────────────────────────────────────
-  // 构造函数最后一行会调 `this.registerScopePromptInjection()`
-  // （dsh-qqbot/lib/session/session-manager.js:100），在这里拿 this 是唯一
-  // 「进程一起来就有值」的时机。
-  //
-  // 只靠 getOrCreate 会漏掉最要命的那种情况：冷启动后群里每一条消息都被
-  // 闸门判成不回，就没人走到 getOrCreate，manager 一直是 null，冷场判定
-  // 明明命中（kind: 'missed'）也只能记一条 no-session-manager 然后跳过。
-  // 2026-11-09 实际踩到：14:04 启动后所有消息都是 semantic-no，
-  // 14:17 第一次触发就死在这里。
-  if (proto.__dshSuiteSessionCtor !== true) {
-    const construct = proto.registerScopePromptInjection
-    if (typeof construct === 'function') {
-      proto.registerScopePromptInjection = function registerScopePromptInjection(...args) {
-        try {
-          const target = active()
-          target.sessionManager = this
-          // 官方会话模块的 config 里就有工作区（`resolveAgentCwd(this.config.cwd)`），
-          // 记下来之后 guard / 设置页都不用再去读宿主的 cordis.patch.yml。
-          noteWorkspaceOf(target, this)
-          // 这条日志是「冷场到底能不能工作」的分水岭：有它说明捕获时机对上了，
-          // 没有它（只有 startup 里的 sessionCaptured:false）说明补丁打晚了。
-          target.suite?.logDebug?.({ reason: 'session-captured', allow: true, text: 'SessionManager 已捕获' })
-        } catch {
-          // 存不下不影响会话正常注册
-        }
-        return construct.apply(this, args)
-      }
-      Object.defineProperty(proto, '__dshSuiteSessionCtor', { value: true, enumerable: false })
-    }
-  }
-
-  // ── 兜底捕获 ────────────────────────────────────────────────
-  // 构造期补丁打晚了（例如先起了 dsh-qqbot 再装插件）也还能救：
-  // 下一条放行的消息走 getOrCreate 时顺手记一次。
+  // ── 取会话时捕获（唯一路径）─────────────────────────────────
+  // getOrCreate 是原型方法，包装与实例构造时机无关：装上之后任何一次
+  // 官方建/取会话（入站消息、/new、冷场自己的 fireIdle）都会顺手记一次。
   const original = proto.getOrCreate
   proto.getOrCreate = async function getOrCreate(...args) {
     const record = await original.apply(this, args)
@@ -1858,7 +1836,7 @@ function patchSessionModule(mod, logger) {
   return 1
 }
 
-/** 按入口逐个 `import()` 后打钩子（apply 期间的补装路径）。 */
+/** 按入口逐个 `import()` 后打钩子（唯一的安装路径，apply 期间调用）。 */
 async function patchSessionEntries(entries, logger) {
   let applied = 0
   for (const entry of entries) {
@@ -1874,41 +1852,12 @@ async function patchSessionEntries(entries, logger) {
 }
 
 /**
- * 模块求值期就抢着装钩子（异步、不阻塞模块求值），返回打上的模块数。
- *
- * 为什么非抢不可：构造钩子只有「在那个进程 new 出 SessionManager **之前**装上」
- * 才有效。官方插件在自己的 apply 里直接 `new SessionManager(...)`
- * （dsh-qqbot/lib/gateway/bootstrap.js:36），而本插件的 apply 排在它后面、
- * 中间还隔着整份配置读写——结果 2026-11-12 之后每个进程都只剩
- * `sessionManager:true, sessionCaptured:false`：设置页工作区一直为空、
- * 冷场整段失效（日志里 `idle-skip … no-session-manager`）。
- *
- * 能抢到的原因是模块依赖深度：官方那份要先把 index → gateway → bootstrap 一串
- * 模块加载完才 `new`，而这里在模块求值期就直接 import 会话模块本身，
- * 少走好几跳（loader 的 entry 是并发加载的，谁先开始谁的模块树先就绪）。
- * 抢不到也不亏：apply 里那次 `installSessionCapture(ctx)` 照样补，且 loader 锚定的目录更准。
- *
- * 刻意**不用** `require(esm)` 同步装：拿不到 `@deepseek-ai/*` 时 require 会把
- * 这个模块记成加载失败，后面官方插件自己 import 同一个 URL 会直接抛——为了一次
- * 提前量把机器人弄挂，不值。
- */
-function startEarlySessionPatch() {
-  try {
-    // 模块求值期没有 ctx，只能按 env 约定猜 profile（缺省 web）；apply 里会用 loader 校正。
-    const entries = sessionEntrypoints(currentProfileDirs())
-    if (entries.length === 0) return Promise.resolve(0)
-    return patchSessionEntries(entries, null).catch(() => 0)
-  } catch {
-    return Promise.resolve(0)
-  }
-}
-
-/** 那次抢装的结果（打上的模块数），只进 startup 调试日志：用来分辨「装上了但没赶上」和「根本没装上」。 */
-const SESSION_EARLY_PATCH = startEarlySessionPatch()
-
-/**
  * 装冷场用的会话捕获补丁：目录定位按 `scanPlan`（loader 锚定优先，env 猜测退路），
  * 一个都没打上、且计划允许兜底时才退回扫描全部 profile。
+ *
+ * 曾经还有一条「模块求值期抢装」路径（startEarlySessionPatch）：当年要在官方
+ * `new SessionManager` 之前装上构造期钩子。0.5.6 移除了构造期钩子挂点后，
+ * 捕获只剩 getOrCreate 原型包装——包装与构造时机无关，抢跑失去意义，整段删除。
  */
 async function installSessionCapture(ctx) {
   const logger = ctx?.logger ?? console
@@ -1972,8 +1921,9 @@ function idleImageBlock(target, groupId, entry, from = 'idle-recall') {
 async function fireIdle(target, manager, groupId, decision, ring, now) {
   const entry = decision.entry !== null && typeof decision.entry === 'object' ? decision.entry : {}
   const replyTarget = { scope: 'group', targetId: groupId }
-  // 5 分钟内的消息走被动回复；超了由官方 reply-target 自动降级成主动推送
-  // （2026-11-09 实测两个群都 200，见 .workbuddy/memory）。
+  // msgId 只是会话的初始地址：0.5.6 起补话回合被官方 TurnTracker 判成 internal
+  // （schedule 来源），出站按 forceProactive 主动推送，msgId 不会被用上——
+  // 保留它只为旧版上游仍能吃 5 分钟被动窗口（2026-11-09 实测两个群都 200）。
   if (typeof entry.id === 'string' && entry.id !== '') replyTarget.msgId = entry.id
 
   const senderId = typeof entry.senderId === 'string' ? entry.senderId : ''
@@ -2032,7 +1982,9 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   } catch {
     // 开窗失败不影响这一轮，最坏结果是「不接」漏一句
   }
-  agent.followup(userMessageOf(text))
+  agent.followup(scheduledMessageOf(text))
+  // 消息用 schedule 来源（见上方注释与 host.js）：官方 TurnTracker 归类 internal，
+  // 回复 forceProactive 推到群。需要在 QQ 开放平台给机器人开通主动消息。
   // 日志里的 reason 区分来源：'missed' 接上 / 'idle' 冷场找话题 / 'chain' 链式第二步。
   return { ok: true, reason: decision.reason === 'chain' ? 'chain' : decision.kind }
 }
@@ -2726,8 +2678,6 @@ async function runGate(ctx, suite) {
     merge: mergeNow.enabled ? mergeNow.windowMs : false,
     idle: state.idle.enabled ? state.idle.mode : false,
   })
-  // 模块求值期那次抢装（见 startEarlySessionPatch）：这里只等结果，好写进启动日志。
-  const earlyPatch = await SESSION_EARLY_PATCH
   // 冷场要拿 dsh-qqbot 的会话管理器：patch 一次，之后每次官方建/取会话都会留下引用。
   let sessionHooks = 0
   try {
@@ -2759,9 +2709,6 @@ async function runGate(ctx, suite) {
     idleGroups: state.idleTracker?.groups?.size ?? 0,
     sessionManager: sessionHooks > 0,
     sessionCaptured: active().sessionManager !== null,
-    // 模块求值期那次抢装打上了几个模块。0 = 抢装没成功（只能等 apply 里补，
-    // 而那时官方插件通常已经 new 过 SessionManager 了），跟 sessionCaptured 一起看。
-    sessionEarly: earlyPatch,
     // 工作区：观测值（manager.config.cwd）到了就是它，没到就是官方配置里的 cwd。
     // 两个都空才是真不知道——翻日志能直接看出是哪种情况。
     botWorkspace: active().suite?.effectiveWorkspace?.() ?? '',
@@ -2830,6 +2777,8 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   loaderProfileDir: (ctx) => loaderProfileDir(ctx),
   officialQqbotFacts: (ctx) => officialQqbotFacts(ctx),
   scanPlan: (ctx) => scanPlan(ctx),
+  // 会话捕获：0.5.6 起只有 getOrCreate 一条路径，接一个假模块就能验证捕获
+  patchSessionModule,
   // 斜杠命令白名单
   filterSlashMessage: (message) => filterSlashMessage(active(), message),
   splitLeadingSlash,
@@ -2922,6 +2871,7 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   // 造官方 user 消息要宿主 llm：测试里注入假模块，省得依赖真实宿主安装。
   setHostLlm,
   userMessageOf,
+  scheduledMessageOf,
   patchClass: (klass) => patchClass(klass),
   }
   : undefined

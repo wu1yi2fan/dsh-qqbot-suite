@@ -45,7 +45,6 @@ import {
   profileDirOf,
   semanticLogPathOf,
   settingsPathOf,
-  writeBotWorkspace,
   writeFileAtomic,
   writeConfig,
 } from './config.js'
@@ -273,10 +272,14 @@ function watchMediaRefs(ctx, suite) {
 /**
  * 冷场那一轮追加「先看图」例外段。
  *
- * 官方 `im-qqbot` 就是在同一个 waterfall 里注入群提示词的
- * （`session-manager.js: registerScopePromptInjection()`，`order: 90`），
- * 这里挂 `order: 91` 紧跟其后：**只追加、不改用户写的原文**，也不会影响普通回复
- * ——`fireIdle` 没打标记时原样返回。
+ * 这里挂宿主 `system-prompt/assemble` waterfall 的 `order: 91`：**只追加、不改
+ * 用户写的原文**，也不会影响普通回复——`fireIdle` 没打标记时原样返回。
+ *
+ * 历史注：官方 0.5.5 及以前在同一 waterfall 里以 `order: 90` 注入群提示词
+ * （`registerScopePromptInjection`），这里挂 91 是刻意紧跟其后。0.5.6 起官方
+ * 改走 prompt/install.js 的 `service.section`（order 400/440/460），waterfall
+ * 里不再有那个 90 段；本钩子只依赖宿主事件本身，照常工作，只是段落相对位置
+ * 变成了「在官方场景提示词之前」——例外段语义独立，先后无影响。
  *
  * 判据是 `context.agent`（官方也是这么认会话的），不看 scope：
  * 注册在根 ctx 才能收到所有 agent 的 assemble。
@@ -590,7 +593,7 @@ function parseVerdict(text) {
 // 而且 `tool-call-delta` / `usage` 被直接丢掉。
 //
 // 取模块（`newAssembler` / `userMessageOf` / `setHostLlm`）在 ./host.js：
-// gate.js 的冷场补话也要造官方的 user 消息，两边共用同一份锚点解析。
+// gate.js 也要造官方消息（冷场补话用 schedule 来源），共用同一份锚点解析。
 
 /** 把 assembler 当前状态写进 out。
  * 未闭合的未知块会让 `blocks()` 抛错，这时退回 `interruptedBlocks()`（官方给
@@ -1508,7 +1511,8 @@ function createSuite(ctx, rawConfig) {
     // 机器实例（gate.js 在 emit 里捕获）：群健康借它自己的 client 发只读请求。
     bot: null,
     // 机器人工作区（gate.js 从官方 SessionManager.config.cwd 捕获）。
-    // 有值就不再读 profile 的 cordis.patch.yml——那是宿主的配置，只该在保存时写。
+    // 有值就不再读 profile 的 cordis.patch.yml——那是宿主的配置，套件只读不写
+    // （0.5.6 起改 cwd 走官方设置页）。
     botWorkspace: '',
     // 工作区的**配置值**（gate.js 从 loader 里官方插件的生效配置 `im-qqbot.cwd` 读来的）。
     // 运行期观测值要等机器人建立第一个会话才有；在那之前设置页和 guard 都拿它顶上，
@@ -2368,17 +2372,10 @@ function createSuite(ctx, rawConfig) {
           : {}),
       })
 
-      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
-      if (workspace !== '') {
-        mkdirSync(workspace, { recursive: true })
-        // 只写不比：`writeBotWorkspace` 自己会先读后算，内容没变直接 no-op，
-        // 省掉保存前那一趟「为了比而读宿主配置」。
-        writeBotWorkspace(paths.patch, workspace)
-        // 存的是**配置值**，不是观测值：机器人在跑的那份会话还在旧目录
-        // （要 /new 才搬），所以 `botWorkspace` 不能在这里动——否则页面会
-        // 显示一个机器人其实没用上的目录。
-        runtime.officialCwd = workspace
-      }
+      // 工作区（im-qqbot.cwd）不再由本套件代写：官方 dsh-qqbot 0.5.6 起设置页
+      // 可以直接修改「Agent 工作目录」，写宿主的 cordis.patch.yml 这件事交还给
+      // 官方实现（它对自己的条目结构负责）。套件只经 loader 读配置值做展示与
+      // guard 判定（见 gate.js 的 officialQqbotFacts / noteOfficialCwd）。
 
       writeConfig(paths.settings, next)
       config = next
@@ -2396,7 +2393,7 @@ function createSuite(ctx, rawConfig) {
       // 工作区：运行期观测值优先（机器人真在哪个目录跑），没观测到就退到官方插件
       // 配置里的 cwd。只读内存里的两个事实，两条都不是「去翻宿主的 patch 文件」：
       // 一个来自 SessionManager，一个来自 loader 的 entry.options。
-      // 页面上的输入框显示**配置值**（它就是写 im-qqbot.cwd 的那个框），
+      // 页面把**配置值**显示成只读文本（0.5.6 起改 cwd 归官方设置页），
       // 机器人实际在哪个目录跑另开一个字段给页面说明差异——两个混成一个的话，
       // 「改了配置但机器人还在旧目录」这件事在页面上就消失了。
       // 两条都是内存事实：一个来自 loader 的 entry.options，一个来自 SessionManager，
@@ -2440,9 +2437,9 @@ function createSuite(ctx, rawConfig) {
           // 机器人当前实际在哪个目录跑（运行期观测值，未建立会话时为空串）。
           // 页面拿它和输入框里的配置值对比，不一致就说明「改了还没 /new」。
           observedWorkspace,
-          // 工作区没配时，im-qqbot 自己回落到进程 cwd（见 dsh-qqbot 的
-          // `dist/config.d.ts`：cwd 缺省回落到进程 cwd）。设置页拿它当输入框
-          // 的占位示例，不在前端写死一条本机路径。反斜杠换成 / 只为显示一致。
+          // 工作区没配时，官方 0.5.6 的缺省是 ~/.dsh-qqbot/workspace（0.5.4 起不再
+          // 跟随进程目录）。这里仍给进程 cwd 当「额外受管目录」的占位示例，
+          // 不在前端写死一条本机路径。反斜杠换成 / 只为显示一致。
           defaultWorkspace: process.cwd().replace(/\\/g, '/'),
           extras: [...config.guard.extras],
           deny: [...config.guard.deny],

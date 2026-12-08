@@ -199,6 +199,16 @@ window.__ModuleLoader__.load({
   outline-offset: -2px;
 }
 
+/* 只读展示框（机器人工作区）：文字颜色不变，框体给灰色底，别让用户以为是能改的输入项。
+   官方 Input 原语的 className 挂外层 span（灰底给外层，内层 input 同色兜住透底）；
+   原生兜底的 input 自己带 .qs-readonly——底色规则必须写在 .qs-input / .qs-input:hover
+   之后（同权重靠顺序取胜），不然会被原 hover 底色顶掉。 */
+.qs-readonly { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
+.qs-readonly.qs-input, .qs-readonly input {
+  cursor: not-allowed;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05));
+}
+
 /* 数字框：84px、居中、去掉 spinner。**必须写在 .qs-input 后面**——
    兜底路径渲染的是 <input class="qs-input qs-numbox">，两条规则同权重、顺序定胜负。
    写在前面会被 .qs-input 的 min-width:240px / width:100% 顶掉：一个数字框 240px，
@@ -880,6 +890,10 @@ window.__ModuleLoader__.load({
         autoComplete: 'off',
         'aria-label': props.ariaLabel,
         onChange: props.onChange,
+        // 只读展示用：readOnly 挡编辑，disabled 交给浏览器/主题出置灰样式；
+        // 宿主 Input 原语把多余属性透传给内层 input，原生兜底同吃。
+        ...(props.readOnly === true ? { readOnly: true } : {}),
+        ...(props.disabled === true ? { disabled: true } : {}),
       }
       if (hasPrimitive('Input')) {
         return h(ui.Input, { ...shared, className: props.wrapClass })
@@ -1040,7 +1054,6 @@ window.__ModuleLoader__.load({
       const [watchEnabled, setWatchEnabled] = react.useState(true)
       const [watchSeconds, setWatchSeconds] = react.useState('15')
       const [watchMessage, setWatchMessage] = react.useState('')
-      const [workspace, setWorkspace] = react.useState('')
       const [extras, setExtras] = react.useState('')
       const [deny, setDeny] = react.useState('')
       // 群聊放行清单（白名单）：跟上面的黑名单成对，群里不在清单里的工具一律拒。
@@ -1147,7 +1160,6 @@ window.__ModuleLoader__.load({
         setWatchEnabled(next.timeout?.enabled !== false)
         setWatchSeconds(String(Math.round((next.timeout?.ms ?? 15000) / 1000)))
         setWatchMessage(typeof next.timeout?.message === 'string' ? next.timeout.message : '')
-        setWorkspace(next.guard?.workspace ?? '')
         setExtras((next.guard?.extras ?? []).join('\n'))
         setDeny((next.guard?.deny ?? []).join('\n'))
         setAllow((next.guard?.allow ?? []).join('\n'))
@@ -1520,7 +1532,8 @@ window.__ModuleLoader__.load({
                 persist: histPersist,
                 markAnswered: histMark,
               },
-              workspace: workspace.trim(),
+              // 工作区不再随保存提交：im-qqbot.cwd 归官方 0.5.6 设置页管，
+              // 套件只读展示（见「机器人工作区」那一行）。
             }),
           })
           const data = await response.json().catch(() => null)
@@ -2979,19 +2992,18 @@ window.__ModuleLoader__.load({
           stacked: true,
           title: '机器人工作区',
           star: true,
-          desc: '写 im-qqbot.cwd。'
+          desc: 'im-qqbot.cwd，只读展示。0.5.6 起官方 QQ 机器人插件设置页可以直接修改「Agent 工作目录」，套件不再代写宿主配置。'
             + (typeof guard.observedWorkspace === 'string' && guard.observedWorkspace !== ''
-              ? `机器人当前实际在「${guard.observedWorkspace}」跑；这个框里是配置值，改完要发 /new 开个新会话才会搬过去。`
-              : '这里显示的是官方插件配置里的目录——机器人这个进程还没建立过会话，所以还没有「实际在跑」的目录可对比。')
-            + '已有会话不会搬过去——发 /new 重开一个，新会话才建在新目录。',
+              ? `机器人当前实际在「${guard.observedWorkspace}」跑；改完目录要发 /new 开个新会话才会搬过去。`
+              : '机器人这个进程还没建立过会话，所以还没有「实际在跑」的目录可对比。'),
           children: h(TextInput, {
             id: 'qs-workspace',
-            wrapClass: 'qs-inputbox',
-            value: workspace,
+            wrapClass: 'qs-inputbox qs-readonly',
+            value: typeof guard.workspace === 'string' ? guard.workspace : '',
             spellCheck: false,
-            ariaLabel: '机器人工作区',
-            placeholder: state.guard?.defaultWorkspace ?? '',
-            onChange: setWorkspace,
+            ariaLabel: '机器人工作区（只读）',
+            readOnly: true,
+            disabled: true,
           }),
         }),
         h(Row, {

@@ -66,15 +66,28 @@ export function applyPromptOverrides(text, overrides) {
   return out
 }
 
-/** 只收 PROMPT_CATALOG 里登记过的 id，空串表示「用内置原文」。 */
+/**
+ * 跨版本兼容的提示词 id（beta 有、main 没有）：`silence.instruction`。
+ *
+ * main 不注入沉默协议，但设置页的覆盖是**整份替换**（见 index.js save），
+ * 若这里不收它，beta 下写的覆盖会在 main 保存时被抹掉。收进来只是留住值，
+ * main 侧 applyPromptOverrides 不会用到它，切回 beta 才生效。
+ *
+ * 只列这一个，不 blanket 收所有未知 id：未知键一律丢弃仍是默认口径，
+ * 这里仅为已登记的跨版本字段开口子。将来 beta 新增可覆盖条目时要同步加进来。
+ */
+const COMPAT_PROMPT_IDS = ['silence.instruction']
+
+/** 只收 PROMPT_CATALOG + 兼容 id 里登记过的，空串表示「用内置原文」。 */
 function cleanPromptOverrides(input) {
   const out = {}
-  for (const item of PROMPT_CATALOG) {
-    const value = input[item.id]
+  const ids = [...PROMPT_CATALOG.map((item) => item.id), ...COMPAT_PROMPT_IDS]
+  for (const id of ids) {
+    const value = input[id]
     if (typeof value !== 'string') continue
     const text = value.trim()
     if (text === '') continue
-    out[item.id] = text.length > PROMPT_OVERRIDE_MAX ? text.slice(0, PROMPT_OVERRIDE_MAX) : text
+    out[id] = text.length > PROMPT_OVERRIDE_MAX ? text.slice(0, PROMPT_OVERRIDE_MAX) : text
   }
   return out
 }
@@ -110,6 +123,27 @@ export const REPLY_FORMATS = ['auto', 'markdown', 'text']
  */
 export function imageModeOf(image) {
   return IMAGE_MODES.includes(image?.mode) ? image.mode : DEFAULT_CONFIG.image.mode
+}
+
+/**
+ * 以下两组枚举（IMAGE_REPLAY_MODES / HISTORY_MODES）和 historyModeOf 是**跨版本兼容**用的：
+ * 字段本身由 beta 定义并实现，main 没有对应通道，不改任何行为。
+ *
+ * 为什么要在这里认识它们：两个分支共用同一个 settings.json。main 的 normalizeConfig
+ * 原本返回全新对象、只挑自己认识的键——beta 写下的 `image.replay` 与 `history.mode`
+ * 会在 main 保存设置时被整份重写抹掉，切回 beta 就丢了用户的配置。认识它们（原样保留、
+ * 非法值回退默认）就能让配置在两版之间无损往返。只保留值，不实现行为。
+ *
+ * 收敛路径：等 beta 的注入通道 / 图片重放移植到 main，这些字段自然从「兼容」变成「在用」，
+ * 那时删掉这段兼容注释、接上真实实现即可，字段语义无需改动。
+ */
+export const IMAGE_REPLAY_MODES = ['off', 'all', 'groups']
+
+/** 历史投放档位：只认 `history.mode`，非法值退回默认（`body`）。 */
+export const HISTORY_MODES = ['body', 'hybrid', 'inject']
+
+export function historyModeOf(history) {
+  return HISTORY_MODES.includes(history?.mode) ? history.mode : DEFAULT_CONFIG.history.mode
 }
 
 /**
@@ -151,6 +185,9 @@ export const LIMITS = {
   semanticMaxTokens: [16, 8192],
   semanticStaleMinutes: [1, 1440],
   mediaMaxFiles: [1, 5000],
+  // 跨版本兼容字段（见上）：main 不使用，但要在归一化时按 beta 的口径回退非法值，
+  // 避免 beta 的配置在 main 保存时被改写成异常值。
+  replayKeep: [1, 200],
   watchMs: [3000, 120000],
   historyWindow: [0, 50],
   historyMaxChars: [200, 8000],
@@ -260,6 +297,12 @@ export const DEFAULT_CONFIG = {
       gapMinutes: 1,
       maxImages: 4,
     },
+    // 跨版本兼容字段（beta 的图片重放管理）：main 不使用，保留值以便切回 beta 时无损。
+    replay: {
+      mode: 'off',
+      groups: [],
+      keep: 15,
+    },
   },
   debug: false,
   semantic: {
@@ -351,6 +394,8 @@ export const DEFAULT_CONFIG = {
   // 官方 dsh-qqbot 的 historyBuffer 回答完一条就把缓冲清空，且只在真 @ 时注入，
   // 所以套件自己记账（见 history.js）。`window: 0` = 关掉整块注入。
   history: {
+    // 跨版本兼容字段（beta 的上下文注入）：main 不使用，保留值以便切回 beta 时无损。
+    mode: 'body',
     // 注入条数上限：太少接不上话（「前面有人找你」），太多白烧 token。
     window: 20,
     // 注入总字数上限，超了从更旧的丢。
@@ -592,6 +637,7 @@ export function normalizeConfig(input = {}) {
   const idle = source.idle !== null && typeof source.idle === 'object' ? source.idle : {}
   const image = source.image !== null && typeof source.image === 'object' ? source.image : {}
   const recall = image.recall !== null && typeof image.recall === 'object' ? image.recall : {}
+  const replay = image.replay !== null && typeof image.replay === 'object' ? image.replay : {}
   const promptOverrides = source.promptOverrides !== null && typeof source.promptOverrides === 'object'
     ? source.promptOverrides
     : {}
@@ -617,6 +663,14 @@ export function normalizeConfig(input = {}) {
           DEFAULT_CONFIG.image.recall.maxImages,
           ...LIMITS.recallMaxImages,
         ),
+      },
+      // 跨版本兼容：main 不实现图片重放，但值要原样归一化后留住（口径同 beta）。
+      replay: {
+        mode: IMAGE_REPLAY_MODES.includes(replay.mode)
+          ? replay.mode
+          : DEFAULT_CONFIG.image.replay.mode,
+        groups: cleanIds(replay.groups, 50),
+        keep: intAtLeastOne(replay.keep, DEFAULT_CONFIG.image.replay.keep, LIMITS.replayKeep[1]),
       },
     },
     debug: source.debug === true,
@@ -688,6 +742,8 @@ export function normalizeConfig(input = {}) {
       catchUpOnStart: idle.catchUpOnStart !== false,
     },
     history: {
+      // 跨版本兼容：main 不实现注入通道，但档位值要原样留住（口径同 beta）。
+      mode: historyModeOf(history),
       window: intIn(history.window, DEFAULT_CONFIG.history.window, ...LIMITS.historyWindow),
       maxChars: intIn(history.maxChars, DEFAULT_CONFIG.history.maxChars, ...LIMITS.historyMaxChars),
       persist: history.persist !== false,
@@ -793,67 +849,6 @@ export function writeFileAtomic(file, text) {
 /** 写 JSON（先建目录；失败直接抛给设置页）。 */
 export function writeConfig(file, config) {
   writeFileAtomic(file, `${JSON.stringify(normalizeConfig(config), null, 2)}\n`)
-}
-
-/** 定位某个 `- id: xxx` 行在 patch 文本里的起止。 */
-function findRowRange(lines, id) {
-  const start = lines.findIndex((line) => new RegExp(`^- id: ${id}\\s*$`).test(line))
-  if (start < 0) return null
-  let end = start + 1
-  while (end < lines.length && !/^- /.test(lines[end]) && !/^#/.test(lines[end])) end += 1
-  return [start, end]
-}
-
-/**
- * 纯函数：把 patch 文本里的 im-qqbot.cwd 换成 `workspace`，其余行原样返回。
- * 找不到行/结构不认识时返回 null，由调用方决定怎么报错。
- */
-function patchTextWithWorkspace(text, workspace) {
-  const lines = text === '' ? [] : text.split(/\r?\n/)
-  const range = findRowRange(lines, 'im-qqbot')
-  if (range === null) return null
-  const line = `    cwd: '${workspace.replace(/['"\r\n]/g, '')}'`
-
-  for (let i = range[0]; i < range[1]; i += 1) {
-    if (/^\s+cwd:/.test(lines[i])) {
-      lines[i] = line
-      return lines.join('\n')
-    }
-  }
-  let anchor = -1
-  for (const pattern of [/^\s{4}preset:/, /^\s{4}appId:/, /^\s{2}config:/]) {
-    for (let i = range[0]; i < range[1]; i += 1) {
-      if (pattern.test(lines[i])) {
-        anchor = i
-        break
-      }
-    }
-    if (anchor >= 0) break
-  }
-  if (anchor < 0) throw new Error('im-qqbot 行结构不认识，拒绝写入 cwd')
-  lines.splice(anchor + 1, 0, line)
-  return lines.join('\n')
-}
-
-/**
- * 只改 im-qqbot 行的 cwd（没有就插在 preset/appId/config 之后），其余原样保留。
- *
- * 写入走「读 → 算 → 比对 → 原子写」：算完再读一次，文件在窗口内被别人改过就
- * 重算（最多 3 次），绝不拿旧快照覆盖别人的写入；3 次都撞车就放弃并报错，
- * 原文件保持不动。
- */
-export function writeBotWorkspace(patchPath, workspace) {
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const before = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
-    const next = patchTextWithWorkspace(before, workspace)
-    if (next === null) throw new Error('profile patch 里找不到 im-qqbot 行')
-    if (next === before) return
-    const current = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
-    if (current !== before) continue
-    writeFileAtomic(patchPath, next)
-    return
-  }
-  throw new Error('cordis.patch.yml 在写入窗口内被外部修改，已放弃本次写入（原文件保留）')
 }
 
 /** 机器人工作区 + 额外受管目录，忽略大小写去重。 */
