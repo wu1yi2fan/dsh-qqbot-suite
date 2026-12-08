@@ -197,8 +197,7 @@ export function apply(ctx) {
     // 那份配置归宿主和官方插件，插件不该为了「早点知道路径」去翻别人的文件。
     //
     // 为什么必须退到配置值：观测值要等机器人建立第一个会话才有，而冷启动后群里
-    // 可能一整天没人让它回话。只认观测值的后果是 deny 整天挂不上、设置页一直空
-    // （2026-11-14 实测：每个进程都是 sessionCaptured:false）。
+    // 可能一整天没人让它回话。只认观测值的后果是 deny 整天挂不上、设置页一直空。
     const workspace = typeof suite.effectiveWorkspace === 'function'
       ? suite.effectiveWorkspace()
       : (typeof suite.botWorkspace === 'function' ? suite.botWorkspace() : '')

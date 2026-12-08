@@ -61,14 +61,12 @@ function normalizeCtx(raw) {
     .filter((item) => item !== null && typeof item === 'object')
     .map((item) => ({
       from: typeof item.from === 'string' ? item.from : '',
-      // `sid` 是发送人短码（2026-11-25 加）：重放时用它重建「昵称(短码)」和
-      // `@名字(短码)` 的解析表；老记录没有就空着，重放时不带短码。
+      // `sid` 是发送人短码：老记录没有就空着，重放时不带短码（用途见 index.js: judgeCtx）。
       sid: typeof item.sid === 'string' ? item.sid : '',
       // 老记录没有 `bot`：缺省按群友处理，重放时不补 `(bot)` 标记。
       bot: item.bot === true,
       text: typeof item.text === 'string' ? item.text : '',
-      // `at` 以前被这层丢掉了，导致重放出来的记录全都没有时间标记
-      // （跟当时真实的 prompt 不一致）。顺手一起留。
+      // `at` 要一起留：重放出来的记录得带时间标记，跟当时真实的 prompt 一致。
       at: Number.isFinite(item.at) ? item.at : 0,
     }))
   const botTexts = Array.isArray(raw.botTexts) ? raw.botTexts.filter((text) => typeof text === 'string') : []

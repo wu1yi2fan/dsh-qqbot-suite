@@ -308,7 +308,7 @@ export const MESSAGE_IMAGE_TITLE = T['recall.message.title']
 /** 多图时的块尾提示：不写这句，模型容易把每张都 read_image 一遍。 */
 export const MESSAGE_IMAGE_HINT = T['recall.message.hint.many']
 /**
- * 单图时的块尾提示（2026-11-10 加）。
+ * 单图时的块尾提示。
  *
  * 补回的往往是一条「只有图、一个字都没有」的消息，正文里唯一的线索就是这个路径。
  * 原来单图也用多图那句「不必每张都读」，等于当场告诉它「可以不看」：实测它就没看，

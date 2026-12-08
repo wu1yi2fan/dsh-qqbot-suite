@@ -6,7 +6,7 @@
  *   - 工作区与工具防护：机器人 cwd、额外受管目录、禁用的全局工具；
  *   - 运行状态：自动识别的机器人名字、语义模型、最近一次判断。
  *
- * 视觉跟 Harness 自己的设置页对齐（2026-11）：
+ * 视觉跟 Harness 自己的设置页对齐：
  *   - 控件一律优先用 Harness 内置的 UI 原语：Switch / Tag / Button / Pill / Menu /
  *     Input / CodeBlock / SegmentedControl / SegmentedTabs / Tooltip / 图标。
  *     它们由前端 bundle 注册在模块表里，可以 require 到，缺了就退回本地实现；
@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
      * 原语在不在，只看是不是空。
      * 别写 `typeof ui.X === 'function'`：宿主里 Button / Input 是 React.forwardRef 产出的
      * **对象**（`{ $$typeof, render }`），typeof 是 'object'，那样判会永远走兜底。
-     * 2026-11-18 设置页「数字框被撑到 240px、同一行的说明被挤成一条竖线」就是它把 Input
+     * 设置页「数字框被撑到 240px、同一行的说明被挤成一条竖线」就是它把 Input
      * 判成了没有。函数组件和 forwardRef 对象都是合法元素类型，所以这里只判空。
      */
     const hasPrimitive = (name) => ui !== null && ui[name] !== null && ui[name] !== undefined
@@ -502,6 +502,14 @@ window.__ModuleLoader__.load({
       { value: 'auto', label: '自动（特殊消息使用markdown格式发送）' },
       { value: 'text', label: '纯文本格式（兼容TIM以及经典版QQ）' },
       { value: 'markdown', label: 'Markdown格式（支持多种样式）' },
+    ]
+
+    // 群历史投放方式（后端 config.js: HISTORY_MODES）。body 是现状。
+    // 浏览器 bundle 引不到后端模块，白名单在这里再抄一份，跟 REPLY_FORMATS 同理。
+    const HISTORY_MODE_OPTIONS = [
+      { value: 'body', label: '拼进正文（默认，现状行为）' },
+      { value: 'hybrid', label: '注入历史（正文只留本次消息）' },
+      { value: 'inject', label: '全部注入（实验性，会改变 agent 看到消息的方式）' },
     ]
 
     const EFFORTS = [
@@ -991,6 +999,7 @@ window.__ModuleLoader__.load({
       // 历史图片召回：相邻间隔超过多少分钟算两批、单轮最多给 agent 几张。
       const [recallGap, setRecallGap] = react.useState('1')
       const [recallMax, setRecallMax] = react.useState('4')
+      const [histMode, setHistMode] = react.useState('body')
       const [histWindow, setHistWindow] = react.useState('20')
       const [histChars, setHistChars] = react.useState('2000')
       const [histPersist, setHistPersist] = react.useState(true)
@@ -1111,6 +1120,9 @@ window.__ModuleLoader__.load({
         setMaxFiles(String(next.media?.maxFiles ?? 100))
         setRecallGap(String(next.image?.recall?.gapMinutes ?? 1))
         setRecallMax(String(next.image?.recall?.maxImages ?? 4))
+        setHistMode(HISTORY_MODE_OPTIONS.some((item) => item.value === next.history?.mode)
+          ? next.history.mode
+          : 'body')
         setHistWindow(String(next.history?.window ?? 20))
         setHistChars(String(next.history?.maxChars ?? 2000))
         setHistPersist(next.history?.persist !== false)
@@ -1515,6 +1527,7 @@ window.__ModuleLoader__.load({
                 maxFiles: maxFilesValue(),
               },
               history: {
+                mode: HISTORY_MODE_OPTIONS.some((item) => item.value === histMode) ? histMode : 'body',
                 window: numberOf(histWindow, 20),
                 maxChars: numberOf(histChars, 2000),
                 persist: histPersist,
@@ -1727,7 +1740,7 @@ window.__ModuleLoader__.load({
       /**
        * 两级：第一层选功能模块（分组），第二层选该模块里的条目。两个都是下拉。
        *
-       * 为什么不再平铺：37 条全量列表约 2000px，页面被拉得很长（2026-11-18 用户：
+       * 为什么不再平铺：37 条全量列表约 2000px，页面被拉得很长（用户：
        * 「这个界面布局太长了」）。
        * 为什么第二层也是下拉：条目最多的一组 19 条，常显列表再短也占一屏；做成下拉后
        * 整块只剩两行，打开时限高 264px 滚动（用户原话：「我就是要做成另一个下拉列表。
@@ -1925,7 +1938,10 @@ window.__ModuleLoader__.load({
             }),
             ...(promptPicked?.caution === true
               ? [h('p', { className: 'qs-desc qs-caution', style: { display: 'block', margin: '8px 0 0' } },
-                '谨慎修改：该提示词用于防范具体事故（防注入、占位符发进群、图片判定的档位），修改提示词会影响防范效果。')]
+                // 槽位模板条目有自己的针对性提醒（{minutes}/{now} 别删），覆盖通用文案。
+                typeof promptPicked?.cautionNote === 'string' && promptPicked.cautionNote !== ''
+                  ? promptPicked.cautionNote
+                  : '谨慎修改：该提示词用于防范具体事故（防注入、占位符发进群、图片判定的档位），修改提示词会影响防范效果。')]
               : []),
             h('div', { className: 'qs-prompt-actions' },
               h(ActionButton, {
@@ -1966,7 +1982,6 @@ window.__ModuleLoader__.load({
               h('li', null, '[昵称 (openid)] 正文前缀 —— 看门狗靠它配对、工具权限靠它认群聊会话；'),
               h('li', null, 'Image: <路径> 行前缀 —— 图片保护的引用识别只认这个写法；'),
               h('li', null, '[图片×N]、[图片×N（已过滤，看不到内容）] —— 判词规则和回归测试都按它匹配；'),
-              h('li', null, '（群里已经安静了 N 分钟…） —— 带分钟数和上一条原文；'),
               h('li', null, '【判断对象】这类小节标题、只输出一个词：YES 或 NO —— 输出协议，改了模型就不按格式答。')))
         )
       )
@@ -2234,8 +2249,8 @@ window.__ModuleLoader__.load({
 
           idleOn && idleMode !== 'recall' ? h(Row, {
             title: '找话题次数',
-            desc: '每群每天最多主动找话题几次。说完没人接，半小时后当天收手——'
-              + '没人理还继续说，那就成自言自语了。',
+            desc: '每群每天最多主动找话题几次。它这一句发出去之后就算一次，'
+              + '群里没人接也不再追加——没人理还继续说，那就成自言自语了。',
             control: h(NumberField, {
               id: 'qs-idle-chat-daily',
               value: idleChatDaily,
@@ -2339,7 +2354,6 @@ window.__ModuleLoader__.load({
                 + (typeof idlePicked.time === 'string' && idlePicked.time !== '' ? ` ${idlePicked.time}` : '')
                 + ` 说的「${idlePicked.text === '' ? '（没有正文）' : idlePicked.text}」去触发：`
                 + (idlePicked.answered === true ? '它已经回过这条，会按「自己找话」走。' : '这条还没被回过，按「补回」走。')
-                + (idlePicked.muted === true ? '今天这个群的自动冷场已经收手了，手动触发不受影响。' : '')
               ) : h('p', { className: 'qs-note', key: 'target' },
                 // 群历史环是纯内存（重启即空），所以按钮会在启动后一段时间里灰着。
                 // 不写清原因，用户只会看到「按钮点不了」。
@@ -2454,6 +2468,23 @@ window.__ModuleLoader__.load({
         h(GroupTitle, {
           title: '群聊上下文管理',
           hint: '在消息中插入群聊历史记录，帮助 Agent 更好的理解上下文。',
+        }),
+        h(Row, {
+          title: '历史消息投放方式',
+          hint: '决定群历史以什么形式给到 Agent。\n\n拼进正文（默认）：历史记录拼接在消息正文里，和现状完全一样。\n\n'
+            + '注入历史：正文只保留本次收到的消息，群历史作为独立的消息事件注入到会话中，'
+            + '由 Agent 在每次生成前读到。图片仍走正文。\n\n'
+            + '全部注入：历史、图片、冷场策略全部改为注入，正文只保留本次消息。'
+            + '这是实验性档位，会改变 agent 看到消息的方式，出现异常请切回「拼进正文」。\n\n'
+            + '后两档为实验性功能，切换后立即生效（无需重启），可随时切回默认做对比。',
+          desc: '选择群历史交给 Agent 的方式。',
+          control: h(MenuSelect, {
+            id: 'qs-hist-mode',
+            value: histMode,
+            options: HISTORY_MODE_OPTIONS,
+            onChange: setHistMode,
+            ariaLabel: '历史消息投放方式',
+          }),
         }),
         h(Row, {
           title: '历史消息条数',

@@ -3,7 +3,7 @@
  *
  * 为什么不用官方 `@tencent-connect/dsh-qqbot` 的 historyBuffer：
  *
- *   1. 它**回答完一条就把整个群的缓冲清空**（`dist/transport/inbound.js:48`
+ *   1. 它**回答完一条就把整个群的缓冲清空**（`dist/transport/inbound.js`
  *      的 `clearGroupHistory()`，CHANGELOG 0.5.3「群聊回复后自动清理历史上下文」），
  *      于是下一轮能看到的只有「它上次说话之后群里又说的话」，经常只剩一两条，
  *      遇到「前面有人找你」这种指代就无从判断；
@@ -48,7 +48,7 @@ function flat(value, max = ENTRY_MAX_CHARS) {
 export { flat as flatText }
 
 /**
- * 合并转发（2026-11-26 加，见 dev/changes）。
+ * 合并转发（见 dev/changes）。
  *
  * QQ 的合并转发经官方 SDK 拍平后长这样（换行在当前消息里保留，历史渲染时才压平）：
  *
@@ -62,8 +62,8 @@ export { flat as flatText }
  *   [附件1] 类型:图片 文件名:… URL:https://…
  *
  * 为什么要单独识别：转发记录是**别的群的对话**，里面的人在跟别人说话。
- * 2026-11-26 的事故就是它把转发里的提问当成了问自己的（还把另一个 bot 在
- * 那个群里的回答复述了一遍）。渲染时打【转发】边界标记 + 压成摘要，
+ * 不打边界的话，它会把转发里的提问当成问自己的，另一个 bot 的回答也会被复述。
+ * 渲染时打【转发】边界标记 + 压成摘要，
  * 附带的 URL / 文件名噪音一并去掉——不然一条转发就能吃掉整个注入窗口。
  */
 
@@ -157,8 +157,7 @@ export function memberNames(entries, extra) {
  *
  * 为什么必须归一化：QQ 群消息的 content 里，@ 元素就是原样的 `<@!32位openid>`。
  * 判官模型看到裸 openid 无从知道那是谁，历史里只要出现一次「带这串 → 机器人回过」，
- * 它就会把任意一条带 `<@...>` 的消息当成「@ 了机器人」——2026-11-25 19:43 的误判
- * 就是这么来的（`<@921FA127…>` 其实是发送者 Hamura 自己的 id）。
+ * 它就会把任意一条带 `<@...>` 的消息当成「@ 了机器人」。
  *
  * 解析不到昵称时写 `@某人(短码)`：至少保留短码，模型能自己跟发送人的短码比对。
  */
@@ -217,7 +216,7 @@ function entryBodyOf(entry) {
  * @returns {string} 空字符串表示没内容可注入。
  */
 export function renderHistoryBlock(entries, options = {}) {
-  // `excludeBot`（2026-11-26 加，找话题场景用）：机器人自己的发言不当素材，
+  // `excludeBot`（找话题场景用）：机器人自己的发言不当素材，
   // 由调用方单独渲染成「你最近说过的话」块（见 idle.js: ownBlockFor）。
   const list = options.excludeBot === true && Array.isArray(entries)
     ? entries.filter((entry) => entry?.bot !== true)
@@ -263,7 +262,7 @@ export function renderHistoryBlock(entries, options = {}) {
  * 所以「✓ = 已回复」这个信息只能塞进 content 前缀（官方渲染器不认识额外字段）。
  * 语义判断那条路要传 `markAnswered: false`，否则判定输入里会多一个 ✓。
  *
- * 发送人短码（2026-11-25 加）：官方渲染器写死了 `[名字 (senderId)]`，喂全量
+ * 发送人短码：官方渲染器写死了 `[名字 (senderId)]`，喂全量
  * openid 的话每条记录后面挂 32 位十六进制。这里只给前 8 位，渲染成
  * `[风卷残云 (F6BD1EFC)]`，跟消息里 `@名字(短码)` 的短码对得上。
  * **只改这一份注入用条目**：看门狗配对读的是 `ctx.message` 自带的全量 senderId，
@@ -275,7 +274,7 @@ export function toSdkEntries(entries, options = {}) {
   const markAnswered = options.markAnswered !== false
   const names = memberNames(entries)
   return pickWindow(entries, options).map((entry) => {
-    // 转发条目（2026-11-26 加）：SDK 注入没有块级说明可插，边界信息只能
+    // 转发条目：SDK 注入没有块级说明可插，边界信息只能
     // 内联进正文前缀——比【转发】多一句，因为这里没有 legend 行兜底。
     const isForward = isForwardText(entry?.text)
     const body = isForward ? `【转发·别的群的聊天记录，里面的人在跟别人说话】${forwardDigest(entry?.text)}` : flat(renderMentions(entry?.text, names))
@@ -318,7 +317,7 @@ export function entryFromMessage(message) {
 /**
  * 机器人自己发出去的一条（从 send / sendText 补丁里记）。
  *
- * `cold`（2026-11-18 加）：这一条是不是**冷场触发**的那一轮发出来的。
+ * `cold`：这一条是不是**冷场触发**的那一轮发出来的。
  * 判据由调用方给（`gate.js: rememberBotText()` 用冷场判词窗口 `isLabelWindow`），
  * 这里只负责记下来——落盘后设置页「聊天记录」能把这类回复标成「冷场」。
  */

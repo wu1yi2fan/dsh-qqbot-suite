@@ -11,21 +11,24 @@
  * 三种模式共用同一个触发器（语义判「不回」的那条 + 安静够久），区别只在触发后做什么。
  * 只有 chain 里「接上」和「找话题」先后生效；recall 和 chat 互斥。
  *
- * 防自嗨的三道闸全部只管「找话题」：日额度（chatDailyLimit）、说完没人接
- * 30 分钟当天收手（awaiting + IDLE_SILENCE_MS）、当天静音（muted）。
- * 「接上」是响应性的（有人先说了话），不占找话题的额度，也不被它的静音连坐。
+ * 防自嗨全部落在「找话题」这条分支上，只有两条：
+ *   - 判定里的 `last-is-bot`：群历史最后一条是它自己说的 → 不算冷场，不触发。
+ *     这是用户定的口径——它刚说完，正是等别人接的时候；
+ *   - `cooldownMinutes`：两次主动发言的最小间隔（默认 60 分钟）。这个默认值同时也
+ *     盖住了 dsh-qqbot 的 `IdleEvictor`（`sessionIdleTimeout` 默认 30 分钟回收会话）：
+ *     刚回收完不会立刻又去 `getOrCreate` 重建一次会话。
+ * 日额度 `chatDailyLimit` 是硬上界；「接上」是响应性的（有人先说了话），不占这个额度。
  *
- * 为什么找话题等待的上限之外还有一条 30 分钟护栏：dsh-qqbot 的 `IdleEvictor`
- * 默认 30 分钟回收会话（`sessionIdleTimeout`），回收后 record 被删、agent 被 dispose。
- * 触发时虽然会经 `getOrCreate` 重建（见 gate.js），但重建意味着一次 resume，没必要为
- * 「冷场」付出这个代价。
+ * 曾经还有一套「说完没人接 30 分钟 → 当天静音该群」的护栏（`awaiting` / `muted`），
+ * 已整体删除：它跟在群里发没发出去无关，只要这一轮空输出就武装，
+ * 实际生效的场景恰好是「它一句话都没说」——与 `last-is-bot` 的口径冲突。
  *
  * 这个模块只做纯逻辑（判定、状态、拼正文），定时器和真正的 followup 在 gate.js：
  * 那边拿得到 agent，测试这边不启动宿主也能跑。
  */
 import { clockOf, flatText, renderHistoryBlock } from './history.js'
 // 可改写的提示词原文：与设置页共用同一份常量（设置页看到的原文就是这里用的句子）。
-import { PROMPT_TEXT as T } from './prompts.js'
+import { PROMPT_TEXT as T, SILENCE_TOKEN } from './prompts.js'
 
 /** 冷场阈值（分钟）：用户要求锁死上限 30。 */
 export const IDLE_MINUTES_MIN = 1
@@ -56,16 +59,9 @@ export const IDLE_CHAT_DAILY_MAX = 20
  */
 export const IDLE_MODES = ['recall', 'chat', 'chain']
 /**
- * 主动说过一次之后，这么久还没人接话就当天收手。
- * 这条是防自嗨的主护栏：没人理的群，它越说越像自言自语。
- */
-export const IDLE_SILENCE_MS = 30 * 60_000
-/**
  * 冷场那一轮的「判词窗口」时长：从把这一轮交给 agent 起算，到它把话说完为止。
  *
  * 这段时间里单独一句「不接」是决策标签漏成了正文（见 `isIdleSilence`），要当空输出吞掉。
- * **不是**静音护栏：`IDLE_SILENCE_MS` 管「说完没人接就当天收手」，两者曾经共用一个
- * `awaiting` 字段，结果手动触发不置它 → 判词窗口跟着一起没了（2026-11-15 修）。
  * 有人说话就清（`noteInbound`），所以这里只是兜底上限，10 分钟够一轮跑完还有余量。
  */
 export const IDLE_LABEL_MS = 10 * 60_000
@@ -134,13 +130,8 @@ function newGroupState() {
     armedAt: 0,
     /** 武装时的锚点消息快照：链式找话题的正文要引用它 */
     armedEntry: null,
-    /** 找话题后是否还在等有人接 */
-    awaiting: false,
-    awaitingAt: 0,
-    /** 最近一次冷场开口的时刻（判词窗口起点，与 `awaiting` 无关） */
+    /** 最近一次冷场开口的时刻（判词窗口起点） */
     labelAt: 0,
-    /** 当天不再找话题（日期键）。只挡找话题分支，不挡接上。 */
-    muted: '',
   }
 }
 
@@ -170,17 +161,13 @@ export class IdleTracker {
     state.armed = false
     state.armedAt = 0
     state.armedEntry = null
-    state.awaiting = false
-    state.awaitingAt = 0
     state.labelAt = 0
   }
 
   /**
    * 这一轮已经交给 agent 了（自动触发和设置页「立即回复」共用）。
    *
-   * 只开判词窗口，**不动 `awaiting`**：后者负责「说完没人接就当天收手」，
-   * 手动点一次就置它会顺手把该群静音一整天（见 `noteManualFire`）。
-   * 早于 `followup` 调用，才能保证出站时窗口已经开着。
+   * 只开判词窗口。早于 `followup` 调用，才能保证出站时窗口已经开着。
    */
   noteColdTurn(groupId, now) {
     const state = this.stateOf(groupId)
@@ -243,9 +230,8 @@ export class IdleTracker {
   /**
    * 「找话题」触发成功（模式 chat，或 chain 的第二步）。
    *
-   * 记找话题自己的日额度（与接上分开）；置 `awaiting`：说完没人接超过
-   * `IDLE_SILENCE_MS` 就 `muteForDay`，当天不再找话题——这是防自嗨的主护栏。
-   * **清掉武装且不置新的**：链深锁死 1，找话题这一轮之后当天不再有链。
+   * 记找话题自己的日额度（与接上分开）。**清掉武装且不置新的**：链深锁死 1，
+   * 找话题这一轮之后当天不再有链。
    */
   noteChatFired(groupId, entry, now) {
     const state = this.stateOf(groupId)
@@ -261,16 +247,6 @@ export class IdleTracker {
     state.armed = false
     state.armedAt = 0
     state.armedEntry = null
-    state.awaiting = true
-    state.awaitingAt = now
-  }
-
-  /** 找话题没人接，当天收手（只挡找话题分支；接上是响应性的，不受影响）。 */
-  muteForDay(groupId, now) {
-    const state = this.stateOf(groupId)
-    state.muted = dayKey(now)
-    state.awaiting = false
-    state.awaitingAt = 0
   }
 
   /**
@@ -278,8 +254,6 @@ export class IdleTracker {
    *
    * 和 `noteRecallFired` / `noteChatFired` 只差几件事，件件都关键：
    *   - **不动额度计数**：手动点一次不该吃掉当天的主动发言额度；
-   *   - **不置 `awaiting`**：那个标记配合 `IDLE_SILENCE_MS` 会「没人接就当天收手」，
-   *     手动试一次就把找话题静音一整天，等于帮了个倒忙；
    *   - **不武装链**：手动是试效果用的，不该顺手给群里布一条链。
    * 必须记的仍然要记：`lastHandled` 挡住 30 秒后扫描器把同一条再补一次，
    * `lastFireAt` 让冷却窗口照常生效。
@@ -316,9 +290,8 @@ export class IdleTracker {
  *   - `chain`：先补回；若已武装（补回发过）且距武装 ≥ chatMinutes，再找一次话题
  *     （kind 'chat' + reason 'chain'，正文引用武装时的锚点消息）。
  *
- * @returns {{ kind: 'missed'|'chat'|'none', entry?: object, reason: string, mute?: true, catchUp?: boolean }}
+ * @returns {{ kind: 'missed'|'chat'|'none', entry?: object, reason: string, catchUp?: boolean }}
  *   `kind: 'none'` 时 `reason` 说明为什么——调试日志里靠它定位「为什么没触发」。
- *   `mute: true` 表示找话题的「说完没人接」护栏到点了，调用方要 `muteForDay`。
  *   `since` 是本次进程的启动时间：早于它的消息只来自落盘回填，
  *   重启后不该对着昨天的记录搭话。
  */
@@ -372,9 +345,7 @@ export function decideIdle({ ring, state, config, now, since }) {
   const cooling = lastFireAt > 0 && at - lastFireAt < cooldownMin * 60_000
   const recallUsed = st.day === day && Number.isFinite(st.count) ? st.count : 0
   const recallLimit = Number.isFinite(conf.dailyLimit) ? conf.dailyLimit : 3
-  // 找话题的三道闸：日额度、当天静音、说完没人接超时（到点返回 mute 让调用方记账）。
-  const gaveUp = st.awaiting === true
-    && at - (Number.isFinite(st.awaitingAt) ? st.awaitingAt : 0) > IDLE_SILENCE_MS
+  // 找话题的两道闸：日额度 + 两次发言最小间隔。
   const chatUsed = st.chatDay === day && Number.isFinite(st.chatCount) ? st.chatCount : 0
   const chatLimit = Number.isFinite(conf.chatDailyLimit) ? conf.chatDailyLimit : 2
 
@@ -386,8 +357,7 @@ export function decideIdle({ ring, state, config, now, since }) {
     return { kind: 'missed', entry: last, reason: pendingHit ? 'missed' : 'catch-up', catchUp }
   }
 
-  // ── 分支二：找话题。三道闸挡住时返回 none；gave-up 顺带让调用方记静音。 ──
-  if (gaveUp) return { kind: 'none', reason: 'gave-up', mute: true }
+  // ── 分支二：找话题。日额度和冷却挡住时返回 none。 ──
 
   // chain 的第二步：补回发过（armed）且过了 chatMinutes 还没人接。
   // 豁免 cooldown（它不是一次新的主动决定，是同一条链的后半段）和 already
@@ -396,7 +366,6 @@ export function decideIdle({ ring, state, config, now, since }) {
     && at - (Number.isFinite(st.armedAt) ? st.armedAt : 0)
       >= (Number.isFinite(conf.chatMinutes) ? conf.chatMinutes : 15) * 60_000
   if (chainHit) {
-    if (st.muted === day) return { kind: 'none', reason: 'muted' }
     if (chatUsed >= chatLimit) return { kind: 'none', reason: 'chat-daily-limit' }
     return { kind: 'chat', entry: st.armedEntry ?? last, reason: 'chain', catchUp: false }
   }
@@ -404,7 +373,6 @@ export function decideIdle({ ring, state, config, now, since }) {
   // 模式 chat：同样的触发器（被拦的那条没人接），动作换成找话题。
   if (mode === 'chat' && missedHit) {
     if (already) return { kind: 'none', reason: 'already' }
-    if (st.muted === day) return { kind: 'none', reason: 'muted' }
     if (chatUsed >= chatLimit) return { kind: 'none', reason: 'chat-daily-limit' }
     if (cooling) return { kind: 'none', reason: 'cooldown' }
     return { kind: 'chat', entry: last, reason: 'idle', catchUp }
@@ -426,11 +394,11 @@ export function historyBlockFor(ring, historyConfig, options = {}) {
 }
 
 /**
- * 「你最近说过的话」块（2026-11-26 加，见 dev/changes）。
+ * 「你最近说过的话」块（见 dev/changes）。
  *
  * 背景：找话题（chat / chain）把历史块整段给模型时，里面最大的「话题」往往就是
- * 它自己刚说过的话——2026-11-26 18:55 它把 48 分钟前自己那条星露谷评论当成
- * 「还没聊完的话头」又接了一遍。这里把 bot 自己的发言单独拆出来渲染成边界块，
+ * 它自己刚说过的话——自己的旧话会被当成「还没聊完的话头」再接一遍。
+ * 这里把 bot 自己的发言单独拆出来渲染成边界块，
  * 配合 `idle.chat.norepeat` 那句禁令；历史块那边用 `excludeBot` 同步滤掉，
  * 自己的话不再当素材出现两次。
  *
@@ -447,15 +415,84 @@ export function ownBlockFor(entries, options = {}) {
 }
 
 /**
+ * 冷场提示词的「主指令」一半（拆分自原 idleStrategyBlock，用户定的口径）：
+ * 「这次要你干什么」那句，**进正文**。护栏另一半（别复读 / 别客服腔 / 可沉默 / 禁占位）
+ * 在 `idleGuardBlock`：body 档拼在正文末尾，hybrid / inject 档随注入通道走（见 gate.js: fireIdle）。
+ * @param {'missed'|'chat'|'chain'} kind 冷场类型。
+ */
+export function idleCoreBlock(kind) {
+  if (kind === 'missed') return T['idle.missed']
+  if (kind === 'chain') return T['idle.chat.chain']
+  // 角色定位由人设负责（这里不再说「你是群里的一个人…」），主指令只剩「这次要你干什么」。
+  return T['idle.chat.continue']
+}
+
+/**
+ * 冷场提示词的「护栏」一半：防复读 / 防客服腔 / 可沉默 / 禁占位。
+ * 这些是踩坑换来的禁令（见各条目的 caution），约束的是「怎么说」，
+ * 放在注入上下文里同样生效，不必和场景说明挤在同一条正文里。
+ */
+export function idleGuardBlock(kind) {
+  if (kind === 'missed') return T['idle.missed.placeholder']
+  return [
+    T['idle.chat.norepeat'],
+    T['idle.chat.tone'],
+    T['idle.chat.silent'],
+    T['idle.chat.placeholder'],
+  ].join('\n')
+}
+
+/**
+ * `{now}` 槽位的值：星期 + 时分（如「周三 14:43」）。
+ * history.js 的 `clockOf` 只有纯 HH:MM；找话题要模型知道「现在大概什么点」
+ * 才能抛应景的话题（晚上聊午饭就怪了），所以带上星期。
+ */
+const WEEK_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+export function nowSlotText(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${WEEK_LABELS[d.getDay()]} ${hh}:${mm}`
+}
+
+/**
+ * 冷场正文的槽位值表：给 `prompts.js: fillSlots` 用。
+ * `minutes` 与 body 函数同口径钳到 ≥1；调用方（gate.js: fireIdle）按类型传
+ * `idle.minutes`（chat）或 `idle.chatMinutes`（chain）。
+ */
+export function idleSlotVars(minutes, now = new Date()) {
+  return {
+    minutes: String(Math.max(1, Math.round(Number.isFinite(minutes) ? minutes : 0))),
+    now: nowSlotText(now),
+  }
+}
+
+/**
  * 方案 A 的正文：把被拦下的那条按官方入站格式重新交给 agent。
  *
+ * 正文是「叙事式」场景说明，不是给 agent 贴「这是一次补回」的机制标签：
+ *   [系统事件：群内已安静 {minutes} 分钟]
+ *   最后一条消息是：
+ *   [昵称 (openid)] 正文
+ *   （那条消息自己的图，如果有）
+ *   之后群里一直没人接话。
+ *   <主指令：看这段时间的话题决定说不说>
+ * 三句场景文案登记在 prompts.js（idle.missed.anchor / .lead / .gap），
+ * 锚点句带 {minutes} 槽位，填值在 gate.js 的 fillSlots（覆盖替换之后）。
+ *
  * `[昵称 (openid)] 正文` 这个前缀不能改：guard 靠它认群聊会话，看门狗也靠它配对。
+ * 它前面加了引导句后不再位于全文开头——两处判定都不要求它在开头：
+ * guard 看的是 `[Current message]` 之后那段，看门狗用子串包含（见 gate.js:401）。
  * 后面不加 `(@you)`——那条消息本来就没点名，补一个反而会误导它。
  *
- * `options.imageBlock`（2026-11-09 加）：那条消息自己的图片路径（`Image: <路径>`）。
+ * `options.imageBlock`：那条消息自己的图片路径（`Image: <路径>`）。
  * 必须给：被拦下的图当时没进官方正文，补回时正文只剩历史环里的 `[图片×1]`，
  * agent 手里没有任何路径，只能猜——实测它猜的结果是一句「不接」直接发进群。
- * 位置在正文之后、那句提示之前：前缀和看门狗配对都不受影响。
+ * 位置在消息本体之后、场景句之前：前缀和看门狗配对都不受影响。
+ *
+ * `options.guardBlock`（取代 omitStrategy）：护栏句（禁占位那句）。
+ * body 档与 main 侧由调用方传 `idleGuardBlock('missed')` 拼进正文；
+ * hybrid / inject 档传空串——护栏随注入通道走，正文只剩「场景 + 消息 + 主指令」。
  */
 export function missedBody(entry, historyBlock = '', options = {}) {
   const name = typeof entry?.name === 'string' && entry.name !== '' ? entry.name : '某人'
@@ -464,20 +501,23 @@ export function missedBody(entry, historyBlock = '', options = {}) {
   const body = typeof entry?.text === 'string' ? entry.text : ''
   const head = typeof historyBlock === 'string' && historyBlock !== '' ? historyBlock.trimEnd() : ''
   const imageBlock = typeof options?.imageBlock === 'string' ? options.imageBlock.trim() : ''
+  const guardBlock = typeof options?.guardBlock === 'string' ? options.guardBlock.trim() : ''
   return [
-    ...(head === '' ? [] : [head]),
+    ...(head === '' ? [] : [head, '']),
+    T['idle.missed.anchor'],
+    T['idle.missed.lead'],
     `${tag} ${body}`,
-    ...(imageBlock === '' ? [] : ['', imageBlock]),
-    '',
-    T['idle.missed'],
-    T['idle.missed.placeholder'],
+    ...(imageBlock === '' ? [] : [imageBlock, '']),
+    T['idle.missed.gap'],
+    idleCoreBlock('missed'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 
 /**
  * 模型有时不输出真正的空，而是输出一句「说明」：`[No response needed]`、`（沉默）`、
  * `（无需回复）`。官方链路只把「空输出」当成不说话（`if (!fullText.trim()) return`），
- * 这些不是空的，所以会原样发进群——2026-11-09 就真发过一条 `[No response needed]`。
+ * 这些不是空的，所以会原样发进群。
  *
  * 只在**整条消息就是这个占位**时才算（超过 40 字一律放过），避免误杀正常回答。
  */
@@ -504,9 +544,9 @@ export function isNonReply(text) {
 /**
  * 「它其实想沉默，但把决定写成了正文」——最典型就是单独两个字「不接」。
  *
- * 证据（2026-11-10 查会话存档）：turn 7 的推理原文是「我倾向不接。空输出。……
- * 但空输出需要什么都不说。直接结束。」，紧接着输出的正文就是「不接」；之后两轮
- * 推理为空、3 个 token，直接复读同一个词，最后在群里真发出去三条。
+ * 证据（查会话存档）：模型在推理里写「我倾向不接。空输出。……
+ * 但空输出需要什么都不说。直接结束。」之后，正文真的输出了「不接」两个字，
+ * 还连续几轮复读同一个词发进群里。
  *
  * 为什么**不**并进 `isNonReply`：这类词在真聊天里是正常回话（「这活你接不接」→
  * 「不接」），全局拦会误杀。只在冷场补回刚开过口、还没人接的那一轮里认（见
@@ -533,7 +573,7 @@ export function isIdleSilence(text) {
  * 这一轮是否还在冷场判词窗口里（`isIdleLabel` 的判据，纯读，不改状态）。
  *
  * 窗口由 `noteColdTurn()` 开、`noteInbound()` 关，`IDLE_LABEL_MS` 兜底。
- * 和 `awaiting` 完全解耦：手动触发不置 `awaiting`，但照样进这个窗口。
+ * 手动触发和自动触发走同一个落点，两者都进这个窗口。
  */
 export function isLabelWindow(state, now = Date.now()) {
   if (state === null || typeof state !== 'object') return false
@@ -544,39 +584,34 @@ export function isLabelWindow(state, now = Date.now()) {
 /**
  * 方案 B 的正文：不是群友发言，也不是命令，而是一段「现在轮到你决定」的说明。
  *
- * 三条边界必须写清楚，否则会退化成助手腔或自嗨：
- *   1. 它只是群里的一个人，不是主持人；
- *   2. 说什么、说不说由它定（空输出 = 什么都不发，官方链路本来就这么处理）；
- *   3. 禁止输出「（沉默）」这类占位——它们会被当成正文真的发进群里。
+ * 结构调整（用户定的口径）：正文 = 场景锚点行 + 主指令（idle.chat +
+ * 重写后的 continue，只抛新话题）；护栏句（norepeat / tone / silent / placeholder）
+ * 经 `options.guardBlock` 进正文（body 档 / main 侧）或随注入通道走（hybrid / inject）。
+ * 原来锚点行里「最后一条是某人说的：……」的引用整段删除——那条消息在历史块里
+ * 本来就有，找话题也不再回应它，引用只剩噪声（纯图消息时更是只剩 `[图片×1]`）。
  *
- * `options.imageBlock`（2026-11-25 加）：最后那条消息自己的图片路径。
- * 找话题的正文只引用了它的文字，纯图片消息就只剩 `[图片×1]`——实测同一个群
- * 有图时回「这系列居然还能续上」，没图时回「不接」或聊到别处去（见 dev/changes）。
- * 只在 `chatBody` 给，`chainBody` 不给：链式第二步的 entry 就是补回那条，图刚给过。
+ * `options.imageBlock`：最后那条消息自己的图片路径。**只有 hybrid / body 档传**——
+ * 找话题不再回应那条消息，带图路径反而和「别提前面发言」打架；
+ * inject 档本来就是空串（gate 侧收窄），missed（补回）的图照给。
  */
 export function chatBody(options = {}) {
   const minutes = Number.isFinite(options.minutes) ? Math.max(1, Math.round(options.minutes)) : 0
-  const entry = options.entry !== null && typeof options.entry === 'object' ? options.entry : {}
-  const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : '某人'
-  const text = String(entry.text ?? '').slice(0, 120)
   const historyBlock = typeof options.historyBlock === 'string' ? options.historyBlock : ''
   // 找话题轮的「你最近说过的话」边界块：由调用方（gate.js: fireIdle）拆好给进来。
   const ownBlock = typeof options.ownBlock === 'string' ? options.ownBlock : ''
   const imageBlock = typeof options.imageBlock === 'string' ? options.imageBlock.trim() : ''
-  const when = minutes > 0 ? `群里已经安静了 ${minutes} 分钟` : '群里安静下来了'
-  const tail = text === '' ? '' : `，最后一条是「${name}」在 ${clockOf(entry.at)} 说的：「${text}」`
+  const guardBlock = typeof options.guardBlock === 'string' ? options.guardBlock.trim() : ''
+  // 锚点行保持带 {minutes} 槽位的模板原文：覆盖替换（copy）发生在 gate.js，
+  // 提前填好分钟数会让设置页的覆盖永远匹配不上。渲染时 fillSlots 统一填值。
+  const anchor = minutes > 0 ? T['idle.chat.anchor'] : '[系统事件：群里安静下来了]'
   return [
     ...(historyBlock === '' ? [] : [historyBlock, '']),
     ...(ownBlock === '' ? [] : [ownBlock, '']),
-    `（${when}${tail}。）`,
+    anchor,
     '',
     ...(imageBlock === '' ? [] : [imageBlock, '']),
-    T['idle.chat'],
-    T['idle.chat.norepeat'],
-    T['idle.chat.continue'],
-    T['idle.chat.tone'],
-    T['idle.chat.silent'],
-    T['idle.chat.placeholder'],
+    idleCoreBlock('chat'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 
@@ -586,32 +621,29 @@ export function chatBody(options = {}) {
  *
  * 和 `chatBody` 的差别：这不是「群冷场了」的场景说明，而是「你刚才接的话没人理」的
  * 交底。锚点消息用武装时的快照（armedEntry），不管 agent 当时补回后说了话没有。
+ *
+ * 锚点行改槽位模板、删掉对那个话头的引用（同 chatBody 的理由）；
+ * 主指令进正文，护栏句经 `options.guardBlock`（body 档 / main 侧）或注入通道。
  */
 export function chainBody(options = {}) {
   const minutes = Number.isFinite(options.minutes) ? Math.max(1, Math.round(options.minutes)) : 0
-  const entry = options.entry !== null && typeof options.entry === 'object' ? options.entry : {}
-  const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : '某人'
-  const text = String(entry.text ?? '').slice(0, 120)
   const historyBlock = typeof options.historyBlock === 'string' ? options.historyBlock : ''
   // 链式第二步也拆：它刚接过话头，更需要看到「哪些已经说过」。
   const ownBlock = typeof options.ownBlock === 'string' ? options.ownBlock : ''
-  const when = minutes > 0 ? `接完那个话头已经过了 ${minutes} 分钟` : '接完那个话头已经有一会儿'
-  const tail = text === '' ? '' : `，那个话头是「${name}」说的：「${text}」`
+  const guardBlock = typeof options.guardBlock === 'string' ? options.guardBlock.trim() : ''
+  const anchor = minutes > 0 ? T['idle.chain.anchor'] : '[系统事件：接完那个话头已经有一会儿，一直没人接]'
   return [
     ...(historyBlock === '' ? [] : [historyBlock, '']),
     ...(ownBlock === '' ? [] : [ownBlock, '']),
-    `（${when}${tail}，一直没人接。）`,
+    anchor,
     '',
-    T['idle.chat.chain'],
-    T['idle.chat.norepeat'],
-    T['idle.chat.tone'],
-    T['idle.chat.silent'],
-    T['idle.chat.placeholder'],
+    idleCoreBlock('chain'),
+    ...(guardBlock === '' ? [] : ['', guardBlock]),
   ].join('\n')
 }
 
 /**
- * 冷场那一轮追加的「先看图」例外段（2026-11-10 加）。
+ * 冷场那一轮追加的「先看图」例外段。
  *
  * 背景：群提示词第五节写着「别人发图不等于要你解说这张图。没人问你图里是什么、
  * 没人让你看，就别描述……」，模型把「没人让你看」读成「可以不看」。冷场补回恰恰
@@ -682,4 +714,43 @@ export function coldStartAssembly(assembled, agent, now = Date.now(), copy = nul
       { name: COLD_START_SECTION_NAME, order: 91, text },
     ],
   }
+}
+
+/**
+ * 沉默协议的 system-prompt 注入。
+ *
+ * 每轮群聊都追加一条，告诉 agent「决定不说话就输出 SILENCE_TOKEN」——口令被
+ * `gate.js` 的出站补丁吞掉，群里看不到，效果等于空输出。之所以不写进人设/群提示词：
+ * 那是静态配置、改一处要动用户自己的文件，而且私聊也会被带上；这里按会话 scope
+ * 注入，只群聊有，私聊永远回话不受影响。
+ *
+ * 纯函数、`isGroup` 由调用方（index.js 从 context-inject 的 agent→群映射）传入，
+ * 避免 idle.js 反向依赖 context-inject 形成循环。非群会话原样返回同一个对象。
+ *
+ * order 92：紧跟官方 groupPrompt（order 90）与冷场例外段（order 91）之后，
+ * 位置更靠后、口径更具体，压过群提示词第五节「输出空内容」的旧说法。
+ */
+export const SILENCE_SECTION_NAME = 'qqbot:silence'
+export const SILENCE_PROMPT = T['silence.instruction']
+
+export function silenceAssembly(assembled, isGroup, copy = null) {
+  if (isGroup !== true) return assembled
+  const text = typeof copy === 'function' ? copy(SILENCE_PROMPT) : SILENCE_PROMPT
+  return {
+    ...assembled,
+    sections: [
+      ...(Array.isArray(assembled?.sections) ? assembled.sections : []),
+      { name: SILENCE_SECTION_NAME, order: 92, text },
+    ],
+  }
+}
+
+/**
+ * 整条正文是不是沉默口令。精确整条匹配（trim 后完全相等，容许一层 markdown 包裹），
+ * 命中就当「什么都没说」吞掉。不放宽成子串：正常回话里提到这个词也要照常发出去。
+ */
+export function isSilenceToken(text) {
+  if (typeof text !== 'string') return false
+  const s = text.trim().replace(/^[*_`\s]+/, '').replace(/[*_`\s]+$/, '')
+  return s === SILENCE_TOKEN
 }

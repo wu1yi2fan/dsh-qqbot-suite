@@ -37,9 +37,9 @@ export const MODES = ['keywords', 'semantic', 'all']
  * 设置页「提示词改写」的条目表：id / 展示名 / 分组 / 风险标记都在 `prompts.js`，
  * **原文也从那里取**（`PROMPT_TEXT`），不是在这里再抄一份。
  *
- * 这一点是 2026-11-10 改的：以前这里存着一份「原文副本」，运行时另外写一份字面量，
- * 两处只靠逐字一致维系。副本漂移后设置页照常显示、照常保存，但覆盖永远匹配不上
- * ——`image.hint` 就是这样失效了很久没人发现。现在两边引用同一常量，不存在漂移。
+ * 以前这里存着一份「原文副本」，运行时另外写一份字面量，两处只靠逐字一致维系。
+ * 副本漂移后设置页照常显示、照常保存，但覆盖永远匹配不上（曾有字段这样静默失效）。
+ * 现在两边引用同一常量，不存在漂移。
  *
  * 覆盖仍然是**精确子串替换**（不是重建整段提示词）：提示词照旧由各模块生成，
  * 只在发给模型之前把那几句换成用户填的文案。这样不会动到协议标记、YES/NO 输出要求
@@ -110,6 +110,25 @@ export const REPLY_FORMATS = ['auto', 'markdown', 'text']
  */
 export function imageModeOf(image) {
   return IMAGE_MODES.includes(image?.mode) ? image.mode : DEFAULT_CONFIG.image.mode
+}
+
+/**
+ * 群历史/上下文的投放方式，三档（见 dev/PLAN-上下文注入方案.md）。
+ *
+ * - `body`（默认）：完全现状——历史、图片说明、冷场策略全部拼进消息正文，
+ *   官方 `buildAgentBody()` 渲染成 `[Chat history begins]…[Current message]`。
+ * - `hybrid`：正文只留本次消息；群历史与时间走 pre-step 注入（独立消息事件）；
+ *   图片仍走现有正文读取（`Image: <路径>` / 召回块）。
+ * - `inject`：正文只留本次消息；历史、图片、冷场策略全部走 pre-step 注入。
+ *
+ * 后两档依赖 `context-inject.js` 注册的 `agent/pre-step` 钩子，属于实验性行为；
+ * 非法值（含手改 settings.json 写错的）一律退回 `body`，保证未知输入不改变现状。
+ */
+export const HISTORY_MODES = ['body', 'hybrid', 'inject']
+
+/** 历史投放档位：只认 `history.mode` 一个字段，非法值退回默认（`body`）。 */
+export function historyModeOf(history) {
+  return HISTORY_MODES.includes(history?.mode) ? history.mode : DEFAULT_CONFIG.history.mode
 }
 
 /**
@@ -302,12 +321,8 @@ export const DEFAULT_CONFIG = {
   // 多条消息合并：同一个人在窗口内连着发的几句，合成一条再交给 agent。
   //
   // 默认关闭：开了以后群里所有「没点名的」消息都要多等一个窗口才进链。
-  // 2026-11-09 用户定：合并优先级最高——@、唤醒词、引用同样进窗口，只有行首 `/`
-  // 的斜杠命令绕过（合并后正文不以 `/` 开头，命令会被当成聊天）。
-  // 只在闸门之前的入站层做（gate.js: deferInbound），合并出来的是一条普通消息，
-  // 下游（斜杠过滤、摘图、语义判断、群聊历史、超时看门狗、附件下载）全都不用改。
-  // 为什么不用官方 concurrencyGuard 的 merge：它只能接住「上一轮还在跑时到达的」消息，
-  // 第一条永远进不了批次，最多把 N 次降到 2 次（窗口短时第二条会排到下一轮开头）。
+  // 机制、原理与「合并优先级最高」的原则（@、唤醒词、引用同样进窗口，只有行首 `/`
+  // 的斜杠命令绕过，合并后正文不以 `/` 开头）见 gate.js「多条消息合并」段，那边是唯一权威。
   merge: {
     // 只有严格 true 才开启。
     enabled: false,
@@ -351,6 +366,8 @@ export const DEFAULT_CONFIG = {
   // 官方 dsh-qqbot 的 historyBuffer 回答完一条就把缓冲清空，且只在真 @ 时注入，
   // 所以套件自己记账（见 history.js）。`window: 0` = 关掉整块注入。
   history: {
+    // 投放方式（见 HISTORY_MODES 的注释）：body = 现状正文；hybrid/inject = pre-step 注入。
+    mode: 'body',
     // 注入条数上限：太少接不上话（「前面有人找你」），太多白烧 token。
     window: 20,
     // 注入总字数上限，超了从更旧的丢。
@@ -688,6 +705,9 @@ export function normalizeConfig(input = {}) {
       catchUpOnStart: idle.catchUpOnStart !== false,
     },
     history: {
+      // 三选一；非法值（手改 settings.json 写错的）一律退回 `body`，
+      // 未知输入永远不改现状。window/maxChars 等已有字段照旧钳制，互不覆盖。
+      mode: historyModeOf(history),
       window: intIn(history.window, DEFAULT_CONFIG.history.window, ...LIMITS.historyWindow),
       maxChars: intIn(history.maxChars, DEFAULT_CONFIG.history.maxChars, ...LIMITS.historyMaxChars),
       persist: history.persist !== false,

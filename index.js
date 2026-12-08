@@ -72,13 +72,20 @@ import { readSemanticLog, semanticRowId } from './semlog.js'
 // 单独一个文件是因为 gate.js 也要用，不能各写一份。
 import { newAssembler, setHostLlm, userMessageOf } from './host.js'
 // 冷场那一轮的「先看图」例外段（标记由 gate.js 的 fireIdle 打，这里只负责拼进系统提示词）。
-import { coldStartAssembly, logStampOf } from './idle.js'
+import { coldStartAssembly, logStampOf, silenceAssembly } from './idle.js'
 // 群聊放行清单的唯一算法在 guard.js：设置页要显示「实际生效的清单」，
 // 不能在前端或这里再拼一遍（否则改了一边就会对不上）。
 import { groupAllowedTools } from './guard.js'
 // 「机器人名字」自动获取复用 self.js 的取资料函数：同一条凭据链路、同一份缓存。
 // 门槛用 isSelfActive()（self 子插件是否启用，插件页面控制），不再读配置开关。
 import { getBotProfile, isSelfActive } from './self.js'
+// history.mode = hybrid / inject 档的上下文注入通道（pre-step 钩子；见 context-inject.js）。
+import {
+  contextQueueSnapshot,
+  installContextInject,
+  isGroupAgent,
+  resetContextInject,
+} from './context-inject.js'
 
 export const name = 'qqbot-suite'
 
@@ -148,9 +155,8 @@ function appendJsonl(file, entry, maxBytes = LOG_MAX_BYTES) {
 }
 
 // ── 媒体缓存数量上限 ────────────────────────────────────────────────
-// 官方 dsh-qqbot 在中间件里把图片/视频/文件下载到 ~/.dsh-qqbot/media，
-// 只按 media.ttlHours 过期，不收数量上限。这里补一个兜底清理：
-// 保留最新的 maxFiles 个文件（agent 正在引用的除外），更旧的删掉。
+// 官方只按 media.ttlHours 过期、不收数量上限（背景与值的语义见 config.js: media）。
+// 这里补兜底清理：保留最新的 maxFiles 个文件（agent 正在引用的除外），更旧的删掉。
 
 /** 清理间隔：1 分钟。一次 readdir + stat 的开销远小于一条群消息的处理。 */
 const MEDIA_PRUNE_INTERVAL_MS = 60 * 1000
@@ -271,15 +277,15 @@ function watchMediaRefs(ctx, suite) {
 }
 
 /**
- * 冷场那一轮追加「先看图」例外段。
+ * 在同一处 `system-prompt/assemble` 追加两段（都只追加、不改用户原文）：
+ *   - order 91：冷场那一轮的「先看图」例外段（`fireIdle` 打标记才追加）；
+ *   - order 92：沉默协议，每轮群聊都追加「不说话就输出口令」（scope 判据见下）。
  *
  * 官方 `im-qqbot` 就是在同一个 waterfall 里注入群提示词的
  * （`session-manager.js: registerScopePromptInjection()`，`order: 90`），
- * 这里挂 `order: 91` 紧跟其后：**只追加、不改用户写的原文**，也不会影响普通回复
- * ——`fireIdle` 没打标记时原样返回。
- *
- * 判据是 `context.agent`（官方也是这么认会话的），不看 scope：
- * 注册在根 ctx 才能收到所有 agent 的 assemble。
+ * 这里紧跟其后。判据是 `context.agent`（官方也是这么认会话的）：
+ * 注册在根 ctx 才能收到所有 agent 的 assemble。沉默段的 scope 由
+ * `isGroupAgent()` 从 agent→群映射判，私聊不注入。
  */
 function watchColdStartPrompt(ctx, suite) {
   try {
@@ -287,9 +293,13 @@ function watchColdStartPrompt(ctx, suite) {
       const assembled = await next()
       try {
         // 例外段本身也在设置页可改（「冷场 · 这一轮先看图」），这里把覆盖函数递进去。
-        const merged = coldStartAssembly(assembled, context?.agent, Date.now(),
-          typeof suite?.copy === 'function' ? (text) => suite.copy(text) : null)
-        if (merged !== assembled) suite.logDebug?.({ reason: 'cold-start-prompt', allow: true })
+        const copy = typeof suite?.copy === 'function' ? (text) => suite.copy(text) : null
+        const withColdStart = coldStartAssembly(assembled, context?.agent, Date.now(), copy)
+        // 沉默协议：每轮群聊都追加一条「不说话就输出口令」。scope 从 agent→群映射判，
+        // 私聊（isGroupAgent=false）原样返回，不受影响。
+        const merged = silenceAssembly(withColdStart, isGroupAgent(context?.agent), copy)
+        if (withColdStart !== assembled) suite.logDebug?.({ reason: 'cold-start-prompt', allow: true })
+        if (merged !== withColdStart) suite.logDebug?.({ reason: 'silence-prompt', allow: true })
         return merged
       } catch {
         // 拼不上就退回原样：宁可这一轮按旧行为走，也别把系统提示词弄坏
@@ -664,7 +674,7 @@ function isUnsupportedEffort(error) {
  * 两处各写一份必然会漂移，而重建出来的样本只有跟当时同一份提示词才有比较价值。
  *
  * 思考语言只能靠提示词约束：Harness 的 `LlmCallConfig` 里没有语言开关，各家协议也没有
- * 对应参数（`reasoningEffort` 只控制开关和强度）。2026-11-04 排查到的现象是「写了要中文，
+ * 对应参数（`reasoningEffort` 只控制开关和强度）。实测「写了要中文，
  * 实际仍整段英文」，两个原因叠在一起：
  *   1. 语言要求夹在一堆判定规则中间，权重太低；
  *   2. 结尾「只输出 YES/NO」是英文，模型顺手把整段推理也切回英文。
@@ -674,7 +684,7 @@ function isUnsupportedEffort(error) {
  * 推理是英文时才会用一次，不要拿它当默认。
  *
  * 提示词只管「这句是不是在跟它说」，不管回复风格。图片那句话是**按模式分档**的
- * （2026-11-09 用户要求「先走 A」）：`image.mode = 'agent'` 时图片真的会到 agent 手上、
+ * （用户定的口径）：`image.mode = 'agent'` 时图片真的会到 agent 手上、
  * 它能自己 read_image，所以判词不能再说「你看不到内容」——旧文案会让图片消息几乎必判 NO，
  * agent 连跑都跑不到，图当然一次都没读。另外两种模式下图片确实看不到，照旧要求别因为带图就 YES。
  */
@@ -749,7 +759,7 @@ function judgeSeesImages(config) {
  * 不能拿原文直接比：`gate.js: recordBotText()` 存进 `target.recent` 的是 `norm()` 过的文本
  * （小写、去 markdown、压空白），群聊记录里却是原文；历史条目渲染时还会再过一遍 `flat()`。
  * 一旦有大小写、换行或标点差异就对不上，同一句机器人发言在 prompt 里出现两遍，等于把
- * 「我刚说过话」的信号翻倍（2026-11-04 报障：图片消息被当成「紧跟机器人的短反应」判 YES）。
+ * 「我刚说过话」的信号翻倍（图片消息就被当成「紧跟机器人的短反应」判过 YES）。
  * 只用于比对，不拿去喂模型。
  */
 function judgeKey(value) {
@@ -804,15 +814,14 @@ export function gapText(ms) {
  * `history` 两种形状都认：SDK 的 `{ senderName, content, timestamp }` 和聊天记录文件回读的
  * `{ name, text, at }`，重建样本时走的是后者。
  *
- * **每条记录都带发送时间**（2026-11-04 加）：不带时间时，三个小时前的一句「它刚说完话」
+ * **每条记录都带发送时间**：不带时间时，三个小时前的一句「它刚说完话」
  * 和刚刚说完的一句在提示词里长得一模一样，`semantic` 就会把隔了很久的新话题当成接话，
  * 表现为「很久以前问过一句，现在群里随便说点什么它都回」。间隔超过
  * `semantic.staleMinutes` 时额外标一句，判定规则里也按这个阈值分档（见 `buildJudgeSystem`）。
  *
- * **发送人与 @ 一律写成「群昵称(前8位短码)」**（2026-11-25 加）：平台把 @ 元素原样
+ * **发送人与 @ 一律写成「群昵称(前8位短码)」**：平台把 @ 元素原样
  * 留在正文里（`<@32位openid>`），判官看着裸 openid 分不清是谁，历史上只要有一次
- * 「带这串字符串 → 机器人回过」，它就会把「@ 自己」误判成「@ 机器人」（19:43 那次
- * 判 YES 的直接原因）。现在两边都用同一个短码，模型能直接看出「@ 的对象就是发言人自己」。
+ * 「带这串字符串 → 机器人回过」，它就会把「@ 自己」误判成「@ 机器人」。现在两边都用同一个短码，模型能直接看出「@ 的对象就是发言人自己」。
  */
 export function buildJudgePrompt(input = {}, copy = null) {
   const history = Array.isArray(input.history) ? input.history : []
@@ -900,7 +909,6 @@ export function buildJudgePrompt(input = {}, copy = null) {
   // 超长从**头部**裁：越靠后的越是判断依据（最近几句 + 当前这句）。
   const clipped = context.length > maxChars ? context.slice(context.length - maxChars) : context
   // 覆盖放在裁剪之后：这里全是用户可改的整句，改动只影响措辞，不影响「裁哪儿」。
-  // 2026-11-18 之前这条路没接：判断输入的块抬头/占位句登记了也永远不会生效。
   return typeof copy === 'function' ? copy(clipped) : clipped
 }
 
@@ -930,7 +938,7 @@ export function reasoningLanguage(value) {
  *
  * 为什么不能直接用记录里的 system/prompt 重发：日志里存的是**渲染后的文本**，
  * 改一次 `buildJudgeSystem()` / `buildJudgePrompt()`，旧记录就永远停在改动之前，
- * 重放看着像没生效（2026-11-01 的报障）。所以：
+ * 重放看着像没生效。所以：
  * - system 永远按当前模板现拼（它只依赖唤醒词和机器人名，没有逐条数据可丢）；
  * - prompt 优先用记录里的结构化 `ctx` 按当前模板重拼（quote / 机器人发言都在）；
  * - 老日志没有 `ctx`，只能原文照发，返回值里标 `promptSource: 'recorded'`，
@@ -1002,13 +1010,12 @@ async function judgeWithModel(ctx, suite, messageCtx) {
 
   // 存**结构化**上下文而不是只存渲染好的文本：重放时要能按当前模板重拼
   // （见 `renderJudgeInput()`）。字段名沿用日志里那一份，别混。
-  // `sid`（前 8 位短码）是 2026-11-25 加的：重放要用它重建「昵称(短码)」和
-  // `@名字(短码)` 的解析表，只存昵称的话回放出来的 @ 全变成 `@某人(短码)`。
+  // `sid`（前 8 位短码）：重放要用它重建「昵称(短码)」和 `@名字(短码)` 的解析表，
+  // 只存昵称的话回放出来的 @ 全变成 `@某人(短码)`。
   const judgeCtx = {
     // `at` 是每条消息的发送时间：没有它，重放和真实判定都没法区分「刚说完」和「几小时前」。
-    // `bot` 是 2026-11-25 补的：以前这层把「这句是它自己说的」丢了，判官看到的
-    // 机器人发言跟群友发言长得一样，`judge.material.bot` 那句「带 (bot) 的是它说的」
-    // 从来没有生效过。判定「是不是在接它的话」时这个标记很关键。
+    // `bot` 标记「这句是它自己说的」：判官靠 `judge.material.bot`（带 (bot) 的是它说的）
+    // 区分机器人发言和群友发言，判定「是不是在接它的话」时这个标记很关键。
     history: history.slice(-JUDGE_CTX_HISTORY_LIMIT).map((item) => ({
       from: truncate(item?.senderName ?? item?.name ?? item?.senderId ?? '某人', 32),
       sid: shortCode(item?.senderId),
@@ -1512,7 +1519,7 @@ function createSuite(ctx, rawConfig) {
     botWorkspace: '',
     // 工作区的**配置值**（gate.js 从 loader 里官方插件的生效配置 `im-qqbot.cwd` 读来的）。
     // 运行期观测值要等机器人建立第一个会话才有；在那之前设置页和 guard 都拿它顶上，
-    // 否则「机器人还没回过话」就等于「工作区未知」——2026-11-14 就是这么空了一整天。
+    // 否则「机器人还没回过话」就等于「工作区未知」，guard 会整天挂不上。
     officialCwd: '',
     // 设置页「立即回复」的钩子（gate.js 注册）。没装 gate 时是 null。
     idleHooks: null,
@@ -1766,7 +1773,7 @@ function createSuite(ctx, rawConfig) {
    *   3. 机器人自己的发言，`bot: true`、不可标记，纯当上下文。
    *
    * 放行过的（`answered: true`）**不再丢弃**：排查「它凭什么回这句」时，被回的那句原文
-   * 恰恰是最要紧的一条，丢掉就只剩机器人自说自话（2026-11-04 报障）。页面把它们标成
+   * 恰恰是最要紧的一条，丢掉就只剩机器人自说自话。页面把它们标成
    * 「已回」，也不给「该回」按钮——已经回了，本来就不算漏判。
    *
    * 同一条消息两边都有时只保留聊天记录那行——它的时间戳是消息本身的，
@@ -2868,6 +2875,10 @@ export function apply(ctx, config = {}) {
   startMediaPruner(ctx, suite)
   watchMediaRefs(ctx, suite)
   watchColdStartPrompt(ctx, suite)
+  // history.mode = hybrid / inject 档的正式注入通道（见 context-inject.js；
+  // 越界操作，用户已确认）。body 档下钩子读到档位后直接放行，
+  // 等价于没装。order91 的冷场例外段是另一层（system 段），保持不动。
+  const contextInjectInstalled = installContextInject(ctx, suite)
   ctx.logger?.info?.(`[qqbot-suite] settings: ${suite.paths.settings}`)
   // 启动时把「这一轮到底带了什么配置」记一条：重载后配置没换是常见坑
   // （模块重跑了但服务实例还是旧的），有这条一眼能看出来。
@@ -2875,6 +2886,9 @@ export function apply(ctx, config = {}) {
     reason: 'suite-ready',
     allow: true,
     imageMode: suite.current()?.image?.mode,
+    // 注入通道：装上了才会在 hybrid/inject 档生效；false = 宿主不认 pre-step 事件
+    contextInject: contextInjectInstalled,
+    historyMode: suite.current()?.history?.mode,
     settings: suite.paths.settings,
   })
 }
@@ -2917,5 +2931,9 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   newAssembler,
   fillCollected,
   setHostLlm,
+  // 上下文注入通道（hybrid / inject 档）
+  installContextInject,
+  resetContextInject,
+  contextQueueSnapshot,
   }
   : undefined

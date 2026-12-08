@@ -17,8 +17,8 @@
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { DEFAULT_CONFIG, IMAGE_MODES, REPLY_FORMATS, dshHomeOf } from './config.js'
-import { PROMPT_TEXT as T } from './prompts.js'
+import { DEFAULT_CONFIG, IMAGE_MODES, REPLY_FORMATS, dshHomeOf, historyModeOf } from './config.js'
+import { PROMPT_TEXT as T, fillSlots } from './prompts.js'
 import { HistoryRing, botEntry, entryFromMessage, isForwardText, toSdkEntries } from './history.js'
 import {
   imageLabel,
@@ -38,20 +38,25 @@ import {
   chainBody,
   clearColdStart,
   coldStartAssembly,
-  dayKey,
   decideIdle,
   historyBlockFor,
   isColdStart,
   isIdleSilence,
   isLabelWindow,
   isNonReply,
+  isSilenceToken,
   logStampOf,
   markColdStart,
   missedBody,
   ownBlockFor,
+  idleGuardBlock,
+  idleSlotVars,
 } from './idle.js'
 // 造官方 user 消息（和套件本体共用 host.js 的锚点解析，不各写一份）。
 import { setHostLlm, userMessageOf } from './host.js'
+// history.mode = hybrid / inject 档的正式注入通道（越界操作，用户已确认，记录见 dev/changes/2026-11.md）。
+// gate 只负责「按档位把素材暂存给它」，pre-step 钩子在 context-inject.js 里。
+import { bindAgentGroup, stashGroupContext, stashIdleContext } from './context-inject.js'
 
 export const name = 'qqbot-suite-gate'
 export const inject = ['qqbotSuite']
@@ -489,10 +494,10 @@ function rememberImageIndex(target, ctx) {
 }
 
 /**
- * 「这一次到底交给了 agent 哪些图」的唯一观测点（2026-11-09 加）。
+ * 「这一次到底交给了 agent 哪些图」的唯一观测点。
  *
- * 用户报障原话：「发送图片以后我不知道 agent 到底有没有读图」。之前整条链路上
- * 一行日志都没有，只能靠猜。这里只记**事实**（张数 + 本地路径），不做判断；
+ * 动机：之前整条链路上没有一行日志能看出「agent 到底读没读图」。这里只记**事实**
+ * （张数 + 本地路径），不做判断；
  * 「读没读」由 `guard.js` 的 `image-read` 那行回答，两行配对看就清楚了：
  *   - 有 `image-handoff` 没有 `image-read` → 图给了但没读（多半是判词/正文没让它觉得该读）；
  *   - 两个都没有 → 图根本没到它手上（模式不对、下载失败、索引被 prune 清了）。
@@ -573,12 +578,12 @@ function applyDroppedQuotes(target, msg) {
 }
 
 /**
- * 当前消息是合并转发时，在正文末尾补一段来源说明（2026-11-26 加，见 dev/changes）。
+ * 当前消息是合并转发时，在正文末尾补一段来源说明（见 dev/changes）。
  *
- * 背景：转发记录是别的群的对话，里面的人在跟别人说话。2026-11-26 09:55 那条
- * 转发走 mention 直接放行（不走语义判断），agent 看到的正文就是拍平的
- * `[群聊的聊天记录] === 消息 N === …`，没有任何「这是别的群」的边界——它把
- * 记录里对另一个 bot 的提问当成了问自己的，还把另一个 bot 的回答复述了一遍。
+ * 背景：转发记录是别的群的对话，里面的人在跟别人说话。转发走 mention 直接放行
+ * （不走语义判断），agent 看到的正文是拍平的
+ * `[群聊的聊天记录] === 消息 N === …`，没有任何「这是别的群」的边界——它会把
+ * 记录里对另一个 bot 的提问当成问自己的，还会复述另一个 bot 的回答。
  *
  * 只能追加在末尾：看门狗按正文子串配对、`(@you)` 前缀是官方补的，头部动不得
  * （和 `applyImageText` / `applyDroppedQuotes` 同一约束）。
@@ -638,6 +643,76 @@ function primeGroupHistory(target, ctx) {
 }
 
 /**
+ * 把正文特征串归一化：pre-step 侧用它认领「这条消息对应的注入素材」。
+ * 官方在 gate 之后还会往正文追加 `(@you)` / `Image:` 行，所以只比「特征串
+ * 是不是被认领正文包含」，不要求逐字节相等。
+ * 与 context-inject.js: stripMatchBase 同一套变换（剥 `<@...>` 标记 + 去空白）：
+ * @ 消息的正文带 32 位 openid 标记，两侧都剥掉才不会因为标记被改写而失配。
+ */
+function contextExpectOf(text) {
+  return String(text ?? '')
+    .replace(/<@!?[^<>]*>/g, '')
+    .replace(/\s+/g, '')
+    .slice(0, 64)
+}
+
+/**
+ * inject 档要随注入走的历史图片召回块：内容和 `applyRecallBlock()` 完全一致，
+ * 只是不追加到正文（那一步由注入通道完成）。
+ */
+function recallTextOf(target, ctx) {
+  if (target.imageMode !== 'agent') return ''
+  const msg = ctx?.message
+  if (msg === null || typeof msg !== 'object' || msg.kind !== 'group') return ''
+  const file = target.suite?.paths?.imageIndex ?? ''
+  if (file === '') return ''
+  const block = recallBlockFor(file, {
+    groupId: msg.groupOpenid,
+    excludeMessageId: msg.messageId,
+    gapMinutes: target.imageRecall?.gapMinutes,
+    maxImages: target.imageRecall?.maxImages,
+  })
+  if (block === '') return ''
+  return typeof target.suite?.copy === 'function' ? target.suite.copy(block) : block
+}
+
+/**
+ * hybrid / inject 档：把「这一轮要从正文搬走」的素材暂存给注入通道。
+ *
+ * - hybrid：只搬群历史（图片说明 / 召回块照旧走正文）；
+ * - inject：历史、图片说明、召回块全搬（冷场策略在 fireIdle 里另搬）。
+ *
+ * 暂存失败不影响这条消息：最坏结果是这轮没有注入上下文，正文照常到达 agent。
+ */
+function stashMessageContext(target, ctx, mode) {
+  const msg = ctx?.message
+  if (msg === null || typeof msg !== 'object' || msg.kind !== 'group') return
+  if (msg.senderIsBot === true) return
+  const entries = historyWindowOf(target, msg)
+  const cfg = target.historyConfig ?? DEFAULT_CONFIG.history
+  const historyText = entries.length === 0 ? '' : historyBlockFor(entries, cfg)
+  const injectImages = mode === 'inject'
+  stashGroupContext(msg.groupOpenid, {
+    expect: contextExpectOf(msg.content),
+    historyText,
+    imageText: injectImages && typeof msg.suiteImageText === 'string' ? msg.suiteImageText.trim() : '',
+    recallBlock: injectImages ? recallTextOf(target, ctx) : '',
+  })
+  try {
+    target.suite?.logDebug?.({
+      reason: 'context-inject-stash',
+      allow: true,
+      group: msg.groupOpenid,
+      mode,
+      historyChars: historyText.length,
+      images: injectImages,
+    })
+  } catch {
+    // 日志失败不影响暂存
+  }
+}
+
+/**
  * 放行之后：把群聊窗口交给官方 `buildAgentBody()` 渲染。
  *
  * 以前非 @ 的消息是自己拼一段记录块**追加到 `msg.content` 末尾**，于是正文有
@@ -648,8 +723,24 @@ function primeGroupHistory(target, ctx) {
  * 不改（`(@you)` 由官方补，它确实是在跟机器人说话）。
  *
  * 注：这只影响「要不要拼历史」的渲染分支，不放行任何原本被拦住的消息。
+ *
+ * 按档位分流（见 config.js: HISTORY_MODES）：`hybrid` / `inject`
+ * 档不再写 `ctx.state.history`（正文只留本次消息），改走 `stashMessageContext()`
+ * 把历史暂存给 pre-step 注入通道；`body` 档行为与之前逐字节一致。
  */
 function injectGroupHistory(target, ctx) {
+  const mode = historyModeOf(target.historyConfig)
+  if (mode !== 'body') {
+    stashMessageContext(target, ctx, mode)
+    // primeGroupHistory（判断之前跑）已经把窗口摆进了 ctx.state.history——那是为了
+    // 给语义判断当材料。判断到这里已经结束；而 @ 消息（官方 mention 检测置真的
+    // wasMentioned）会让官方 buildAgentBody() 把 state.history 再渲染一遍进正文，
+    // hybrid / inject 档的「正文只留本次消息」就破了。判断材料已经用完，删掉。
+    if (ctx.state !== null && typeof ctx.state === 'object') {
+      delete ctx.state.history
+    }
+    return
+  }
   const msg = ctx?.message
   if (msg === null || typeof msg !== 'object' || msg.kind !== 'group') return
   if (msg.senderIsBot === true) return
@@ -761,7 +852,7 @@ function filterSlashMessage(target, message) {
 //
 // 位置：`handleInboundMessage`，中间件链之前，也在官方 `concurrencyGuard` 之前。
 //
-// 为什么只能在这里（2026-11-04 用真实实现跑过时序模拟）：
+// 为什么只能在这里：
 //   - 官方 merge 的 key 是「群」，只能接住「上一轮还在跑时到达的」消息；第一条
 //     在 busy 变 true 之前就已经进下游了，永远进不了批次 → 最多把 N 次降到 2 次；
 //   - 在 emit 层故意延迟也一样：延迟发生在「已经进了下游」之后，合并的还是别人；
@@ -775,9 +866,9 @@ function filterSlashMessage(target, message) {
 //     绕过之前先把本群队列全部放出去，顺序才不会反。
 //   - 一批攒到 MERGE_MAX_MESSAGES 条就不再等窗口。
 //
-// 2026-11-09 用户定下的原则：**合并优先级最高**。@、唤醒词、引用一律进队列，
-// 等窗口确认「没有新消息了」再一并放出去——之前它们会绕过窗口、并把同一人攒着的
-// 那批一起挤出去（`flushMergeAll`），表现就是「连发两句被拆成两次回复」。
+// 原则：**合并优先级最高**（用户定，记录见 dev/changes/2026-11.md）。@、唤醒词、引用
+// 一律进队列，等窗口确认「没有新消息了」再一并放出去——它们绕过窗口会把同人
+// 攒着的那批一起挤出去（`flushMergeAll`），表现就是「连发两句被拆成两次回复」。
 //
 // 放出去的是一条普通 InboundMessage（正文换行拼接、附件取并集、messageId 保留第一条），
 // 下游（斜杠过滤、摘图、闸门、群聊历史、看门狗、附件下载）都不用改。
@@ -809,7 +900,7 @@ function senderKeyOf(message) {
  *
  * 只有行首 `/` 的斜杠命令：合并之后正文不再以 `/` 开头，命令会被当成普通聊天，
  * 而且它必须赶在中间件链之前处理。其余一切群聊消息（包括 @、唤醒词、引用）
- * 都进队列——2026-11-09 用户定的：合并优先级最高，等窗口确认没有新消息再一起放。
+ * 都进队列——合并优先级最高（用户定）：等窗口确认没有新消息再一起放。
  */
 function shouldBypassMerge(target, message) {
   if (message === null || typeof message !== 'object') return true
@@ -824,7 +915,7 @@ function shouldBypassMerge(target, message) {
  *
  * 结尾只说「这些是上下文」，**绝不写「图片看不到 / 本地没有文件」**：
  * 那是替 agent 提前下的结论，它看到这句就不去 `read_image` 了，直接当文件不存在
- * （2026-11-10 用户明确要求拿掉）。真查不到时它自己会说读不到，不需要预设前提。
+ * （用户明确要求拿掉这句）。真查不到时它自己会说读不到，不需要预设前提。
  */
 const DROPPED_QUOTES_TITLE = T['quotes.title']
 const DROPPED_QUOTES_HINT = T['quotes.hint']
@@ -847,8 +938,7 @@ function escapeRegExp(value) {
  * 三条约束：
  *   - 只查同一群（`g` 相同），跨群同名文件不能串；
  *   - 命名形状必须**完全**匹配 `_<epoch>_<rand><ext>`，不做前缀近似；
- *   - **只有唯一命中才算**。同名文件发过两次时宁可退回名字，也不要递错图
- *     （2026-11-10 那次「读错图」的教训）。
+ *   - **只有唯一命中才算**。同名文件发过两次时宁可退回名字，也不要递错图。
  */
 function quotedImagePath(target, groupId, filename) {
   const file = target?.suite?.paths?.imageIndex ?? ''
@@ -913,8 +1003,7 @@ function renderQuotedElement(element, resolve) {
  * 同一批里「让位」给最后一个引用的其他几条，把它们引用的内容渲染成一段正文。
  *
  * 一条 InboundMessage 在协议层只能挂**一个**引用（`refMsgIdx` + `msgElements` 成对），
- * 所以 `composeMergeBatch()` 取最后一条之后，其余几条的引用内容会整块消失
- * ——2026-11-10 16:40 那次就是「两条各引用一张图，模型只看到前一张」。
+ * 所以 `composeMergeBatch()` 取最后一条之后，其余几条的引用内容会整块消失。
  * 这里把剩下的当普通文字补进正文：宁可是纯文本，也别让上下文凭空缺一块。
  *
  * 只补「被引用方」的内容，不补那几句自己的话——它们已经在合并后的正文里了。
@@ -958,12 +1047,11 @@ function droppedQuotesBlock(messages, keep, resolve) {
  * 时间戳取最后一条（落盘和回复都按「这段话说完了」算），其余字段沿用第一条
  * （messageId 用它，被动回复仍然有效）。
  *
- * @ 信号必须保留：2026-11-09 起 @ 也进合并队列（合并优先级最高），
+ * @ 信号必须保留：@ 也进合并队列（合并优先级最高），
  * 「mentions/rawEventType 不会出现」的旧假设已不成立。批内任何一条带 @
  * （rawEventType = GROUP_AT_MESSAGE_CREATE，或 mentions[].is_you）时，
  * 合成消息必须带上，否则官方 mentionGate 和套件的 mention 短路全部失效，
- * 掉进语义判断后模型看着裸 <@openid> 根本猜不出是自己被点了名
- * （2026-11-10 17:01 实测翻车：图片 + @ 合并 → 语义判 NO → 没回）。
+ * 掉进语义判断后模型看着裸 <@openid> 根本猜不出是自己被点了名。
  *
  * 引用（refMsgIdx + msgElements）也要一起搬，理由相同：11-09 起引用也进队列，
  * 而 `...first` 只留第一条的字段，引用消息不是批内第一条时，
@@ -1069,8 +1157,7 @@ function flushMergeHead(target, groupId) {
       // 所以坚决不带 allow 字段。
       //
       // `quotes` = 这批里有几条带引用。合成消息只能留一个引用（取最后一条），
-      // 所以 >1 就意味着有引用被丢了——2026-11-10 16:40 那次「读错图」正是这样：
-      // 两条消息各引用一张图，只留了前一条的，模型读的是前一张。
+      // 所以 >1 就意味着有引用被丢了——两条消息各引用一张图时，模型读的是被留下的那张。
       const quotes = batch.messages.filter((item) => {
         return typeof item.refMsgIdx === 'string' && item.refMsgIdx !== ''
       }).length
@@ -1172,6 +1259,36 @@ function deferInbound(target, bot, handle, message) {
 }
 
 /**
+ * 群消息的发送者 ID 收敛成 8 位短码（用户要求与注入历史的 ID 格式一致）。
+ *
+ * 为什么：官方拼正文前缀用的是完整 openid（官方 transport/inbound.js 的
+ * buildUserMessage：`[${displayName} (${senderId})]`），而注入历史
+ * （history.js: renderHistoryBlock）用的是 `昵称(前8位短码)`。hybrid/inject 档下
+ * 两份材料同时在场，模型要靠 ID 对上「历史里那句是谁说的」和「现在这句是谁说的」，
+ * 两种长度会让它对不上号。
+ *
+ * 收敛点选在 prepareInbound（中间件链之前）：
+ * - 斜杠白名单（filterSlashMessage）在它**之前**跑：allowIds 存的是完整 openid，
+ *   必须先比对完再缩短；
+ * - 官方链路对群消息 senderId 的消费全部核过（2026-11-29，@tencent-connect/dsh-qqbot
+ *   本机安装源码）：正文前缀（inbound.js）、会话 record 存储（session-manager.js，
+ *   复活时原样传回；群会话身份是 groupOpenid，不参与比对）、/model /preset 命令白名单
+ *   （commands/auth.js，仅在 access.c2cMode='allowlist' 时生效，默认 'open' 不触发）；
+ *   guard 的群会话识别是纯形状正则（guard.js: GROUP_SENDER_TAG），短码兼容。
+ * - **私聊绝不能动**：c2c 的会话身份 peerId 就是 senderId（inbound.js / shared/scope.js）。
+ *
+ * 已知的小变化：群里官方 `/id` 命令显示的是短码而非完整 openid（misc.js 拿它展示）。
+ */
+function shortenGroupSenderId(message) {
+  if (message === null || typeof message !== 'object') return message
+  const groupId = typeof message.groupOpenid === 'string' ? message.groupOpenid : ''
+  if (groupId === '') return message
+  const senderId = typeof message.senderId === 'string' ? message.senderId : ''
+  if (senderId.length <= 8) return message
+  return { ...message, senderId: senderId.slice(0, 8) }
+}
+
+/**
  * `handleInboundMessage` 里的统一预处理（中间件链之前，ctx 还没建）。
  *
  * 顺序有讲究：先按白名单处理斜杠（可能返回浅拷贝），再按图片策略摘图；
@@ -1183,6 +1300,11 @@ function prepareInbound(target, message) {
     next = filterSlashMessage(target, next)
   } catch {
     next = message
+  }
+  try {
+    next = shortenGroupSenderId(next)
+  } catch {
+    // 缩短失败保持原样：完整 openid 是旧行为，不影响消息本身
   }
   try {
     next = stripGroupImagesEarly(target, next)
@@ -1363,8 +1485,8 @@ function dropQuiet(target, scope, targetId, text, reason = 'quiet-drop') {
  * 平时群里真有人说「这活你接不接」，它答「不接」是正常回话，不能拦。
  * `noteInbound()` 会在有人说话时把窗口清掉，所以这个窗口天然是窄的。
  *
- * 判据**不能**用 `awaiting`（2026-11-15 修）：那个字段还兼着「说完没人接就当天收手」
- * 的静音护栏，手动触发为了避免静音不置它，于是手动那一轮「不接」全漏了。
+ * 判据是 `labelAt` 这个**独立**字段：不能借用别的状态——手动触发为了不静音
+ * 不会置「说完没人接」那个标记，借它会让手动那一轮的「不接」漏发。
  */
 function isIdleLabel(target, scope, targetId, text) {
   if (scope !== 'group' || typeof targetId !== 'string') return false
@@ -1807,14 +1929,12 @@ function patchSessionModule(mod, logger) {
 
   // ── 构造期捕获（主路径）──────────────────────────────────────
   // 构造函数最后一行会调 `this.registerScopePromptInjection()`
-  // （dsh-qqbot/lib/session/session-manager.js:100），在这里拿 this 是唯一
+  // （dsh-qqbot/lib/session/session-manager.js），在这里拿 this 是唯一
   // 「进程一起来就有值」的时机。
   //
   // 只靠 getOrCreate 会漏掉最要命的那种情况：冷启动后群里每一条消息都被
   // 闸门判成不回，就没人走到 getOrCreate，manager 一直是 null，冷场判定
   // 明明命中（kind: 'missed'）也只能记一条 no-session-manager 然后跳过。
-  // 2026-11-09 实际踩到：14:04 启动后所有消息都是 semantic-no，
-  // 14:17 第一次触发就死在这里。
   if (proto.__dshSuiteSessionCtor !== true) {
     const construct = proto.registerScopePromptInjection
     if (typeof construct === 'function') {
@@ -1847,6 +1967,14 @@ function patchSessionModule(mod, logger) {
       const target = active()
       target.sessionManager = this
       noteWorkspaceOf(target, this)
+      // hybrid / inject 档的注入通道要认「这轮 pre-step 属于哪个群」：
+      // getOrCreate 正好同时有 agent 和 replyTarget，顺手记一份映射
+      //（只写 context-inject 的内存 WeakMap，不碰 record 本身）。
+      if (record?.agent !== null && typeof record?.agent === 'object'
+        && record?.replyTarget?.scope === 'group'
+        && typeof record?.replyTarget?.targetId === 'string') {
+        bindAgentGroup(record.agent, record.replyTarget.targetId)
+      }
     } catch {
       // 存不下不影响这次会话
     }
@@ -1876,9 +2004,8 @@ async function patchSessionEntries(entries, logger) {
  *
  * 为什么非抢不可：构造钩子只有「在那个进程 new 出 SessionManager **之前**装上」
  * 才有效。官方插件在自己的 apply 里直接 `new SessionManager(...)`
- * （dsh-qqbot/lib/gateway/bootstrap.js:36），而本插件的 apply 排在它后面、
- * 中间还隔着整份配置读写——结果 2026-11-12 之后每个进程都只剩
- * `sessionManager:true, sessionCaptured:false`：设置页工作区一直为空、
+ * （dsh-qqbot/lib/gateway/bootstrap.js），而本插件的 apply 排在它后面、
+ * 中间还隔着整份配置读写——晚一步就永远补不上：设置页工作区一直为空、
  * 冷场整段失效（日志里 `idle-skip … no-session-manager`）。
  *
  * 能抢到的原因是模块依赖深度：官方那份要先把 index → gateway → bootstrap 一串
@@ -1970,8 +2097,7 @@ function idleImageBlock(target, groupId, entry, from = 'idle-recall') {
 async function fireIdle(target, manager, groupId, decision, ring, now) {
   const entry = decision.entry !== null && typeof decision.entry === 'object' ? decision.entry : {}
   const replyTarget = { scope: 'group', targetId: groupId }
-  // 5 分钟内的消息走被动回复；超了由官方 reply-target 自动降级成主动推送
-  // （2026-11-09 实测两个群都 200，见 .workbuddy/memory）。
+  // 5 分钟内的消息走被动回复；超了由官方 reply-target 自动降级成主动推送。
   if (typeof entry.id === 'string' && entry.id !== '') replyTarget.msgId = entry.id
 
   const senderId = typeof entry.senderId === 'string' ? entry.senderId : ''
@@ -1985,30 +2111,83 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
 
   // 找话题（chat / chain）把机器人自己的发言拆出历史块，单独渲染成边界块；
   // 补回（missed）不拆：它是答一条具体消息，看到自己之前说过什么反而有用。
-  // 2026-11-26 18:55 它把自己 48 分钟前的评论又接了一遍，就是自己的话混在
-  // 素材里被当成了「还没聊完的话头」。
+  // 不拆的话，自己的话混在素材里会被当成「还没聊完的话头」，重复接自己的话头。
   const chatLike = decision.kind !== 'missed'
   const historyBlock = historyBlockFor(ring, target.historyConfig, chatLike ? { excludeBot: true } : {})
   const ownBlock = chatLike ? ownBlockFor(ring) : ''
-  // 补回和找话题都要把那条自己的图一起给：被拦下的图没进过官方正文，只凭 `[图片×1]`
-  // 它既看不到内容也没法 read_image，实测补回会输出一句「不接」，找话题则聊到别处去。
-  // chain 第二步刻意不给：它的 entry 就是补回那条，图刚给过，再给会退化成重复描述
-  // 同一张图（2026-11-25 查日志 16:21 补回 vs 16:52 链式第二步，后者换角度是更好的结果）。
-  const imageBlock = decision.kind === 'missed' || decision.kind === 'chat'
-    ? idleImageBlock(target, groupId, entry, decision.kind === 'chat' ? 'idle-chat' : 'idle-recall')
+  // 补回（missed）把那条消息自己的图一起给：被拦下的图没进过官方正文，只凭
+  // `[图片×1]` 它既看不到内容也没法 read_image，实测补回会输出一句「不接」。
+  // 收窄规则：找话题（chat）不再给图——它已不回应那条消息，带图路径反而
+  // 和「别提前面发言」的主指令打架；chain 第二步也不给：它的 entry 就是补回那条，
+  // 图刚给过，再给会退化成重复描述同一张图。
+  const imageBlock = decision.kind === 'missed'
+    ? idleImageBlock(target, groupId, entry, 'idle-recall')
     : ''
+  // 档位分流（见 config.js: HISTORY_MODES）：hybrid 历史走注入、图片照旧在正文；
+  // inject 全部走注入、正文只留本轮内容。护栏句（按句拆分的口径）
+  // 在 hybrid / inject 两档都随注入走——正文统一是「锚点 + 主指令」，两档行为一致；
+  // body 档与 main 侧护栏拼在正文末尾。
+  const historyMode = historyModeOf(target.historyConfig)
+  const bodyHistoryBlock = historyMode === 'body' ? historyBlock : ''
+  const bodyOwnBlock = historyMode === 'body' ? ownBlock : ''
+  const bodyImageBlock = historyMode === 'inject' ? '' : imageBlock
+  const idleKind = decision.reason === 'chain' ? 'chain' : decision.kind
+  const idleMinutes = decision.reason === 'chain' ? target.idle?.chatMinutes : target.idle.minutes
+  const guardBlock = historyMode === 'body' ? idleGuardBlock(idleKind) : ''
   const body = decision.kind === 'missed'
-    ? missedBody(entry, historyBlock, { imageBlock })
+    ? missedBody(entry, bodyHistoryBlock, { imageBlock: bodyImageBlock, guardBlock })
     : decision.reason === 'chain'
-      ? chainBody({ minutes: target.idle?.chatMinutes, entry, historyBlock, ownBlock })
-      : chatBody({ minutes: target.idle.minutes, entry, historyBlock, ownBlock, imageBlock })
-  // 设置页「Prompt 设置」的覆盖：historyBlock / imageBlock 都已拼进 body，一次替换全带走。
-  const text = typeof target.suite?.copy === 'function' ? target.suite.copy(body) : body
+      ? chainBody({
+        minutes: idleMinutes,
+        entry,
+        historyBlock: bodyHistoryBlock,
+        ownBlock: bodyOwnBlock,
+        guardBlock,
+      })
+      : chatBody({
+        minutes: idleMinutes,
+        entry,
+        historyBlock: bodyHistoryBlock,
+        ownBlock: bodyOwnBlock,
+        imageBlock: bodyImageBlock,
+        guardBlock,
+      })
+  // 设置页「Prompt 设置」的覆盖 + 槽位填值（顺序不能反）：copy 先按「带槽位的静态
+  // 模板」做子串替换，fillSlots 再把 {minutes}/{now} 填成实际值——先填槽的话模板
+  // 里的槽位没了，覆盖永远匹配不上（见 prompts.js: fillSlots 的注释）。
+  const suiteCopy = target.suite?.copy
+  const slotVars = idleSlotVars(idleMinutes, now)
+  const filled = fillSlots(
+    typeof suiteCopy === 'function' ? suiteCopy(body) : body,
+    slotVars,
+  )
+  // hybrid / inject：搬走的段落交给 pre-step 注入通道；特征串取「本轮实际发给
+  // agent 的正文」自身前缀——找话题/链式的正文不再引用 entry.text，认领侧拿
+  // 完整正文做包含匹配，前缀必然命中（取 entry.text 会静默失配）。
+  if (historyMode !== 'body') {
+    try {
+      stashIdleContext(agent, groupId, {
+        kind: idleKind,
+        expect: contextExpectOf(filled),
+        historyText: [historyBlock, ownBlock].filter((text) => text !== '').join('\n\n'),
+        imageText: historyMode === 'inject' ? imageBlock : '',
+        strategyText: historyMode !== 'body'
+          ? fillSlots(
+            typeof suiteCopy === 'function' ? suiteCopy(idleGuardBlock(idleKind)) : idleGuardBlock(idleKind),
+            slotVars,
+          )
+          : '',
+      })
+    } catch {
+      // 暂存失败不影响本轮：正文照常送进 agent
+    }
+  }
+  const text = filled
   // 打标记要在 followup 之前：这一轮的 `system-prompt/assemble` 紧接着就会跑，
   // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
   markColdStart(agent)
   // 判词窗口也在这里开，是自动/手动唯一的共用落点，而且一定早于出站——
-  // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让「手动触发不置 awaiting」把窗口一起带走。
+  // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让三种动作各开一次、还得各记一遍时序。
   try {
     target.idleTracker?.noteColdTurn?.(groupId, now)
   } catch {
@@ -2051,10 +2230,9 @@ async function scanIdle(target, logger) {
       since: target.startedAt,
     })
     if (decision.kind === 'none') {
-      if (decision.mute === true) tracker.muteForDay(groupId, now)
-      // 冷却单独留一条（同一条消息只记一次）：以前它是静默返回，
+      // 冷却单独留一条（同一条消息只记一次）：它是静默返回，
       // 排查时只看到日志空白，会误判成「扫描器没跑」。
-      else if (decision.reason === 'cooldown') {
+      if (decision.reason === 'cooldown') {
         logIdleOnce(target, groupId, { kind: 'none', entry: ring[ring.length - 1] }, 'cooldown', now)
       }
       continue
@@ -2072,8 +2250,8 @@ async function scanIdle(target, logger) {
     try {
       const result = await fireIdle(target, manager, groupId, decision, ring, now)
       if (result.ok === true) {
-        // 两种动作分开记账：接上记补回额度（chain 模式下顺手武装链），找话题记
-        // 自己的额度并置 awaiting（说完没人接当天收手）。手动触发走 noteManualFire。
+        // 两种动作分开记账：接上记补回额度（chain 模式下顺手武装链），找话题记自己的额度。
+        // 手动触发走 noteManualFire。
         if (decision.kind === 'missed') {
           tracker.noteRecallFired(groupId, decision.entry, now, target.idle?.mode === 'chain')
         } else {
@@ -2132,13 +2310,10 @@ function startIdleScanner(target, logger) {
 function idleGroupOptions(target, limit = 8) {
   const list = []
   try {
-    const tracker = target.idleTracker
-    const day = dayKey(Date.now())
     for (const groupId of target.historyRing.groupIds()) {
       const ring = target.historyRing.list(groupId)
       const last = ring.length > 0 ? ring[ring.length - 1] : null
       if (last === null || typeof last !== 'object') continue
-      const state = tracker?.stateOf?.(groupId) ?? {}
       list.push({
         group: typeof groupId === 'string' ? groupId : String(groupId),
         lastAt: Number.isFinite(last.at) ? last.at : 0,
@@ -2149,8 +2324,6 @@ function idleGroupOptions(target, limit = 8) {
         text: typeof last.text === 'string' ? last.text.slice(0, 60) : '',
         lastIsBot: last.bot === true,
         answered: last.answered === true,
-        // 「今天已经收手」只影响自动触发；手动点了照样能发，这里只用来解释现状。
-        muted: state.muted === day,
       })
     }
   } catch {
@@ -2243,10 +2416,10 @@ async function fireIdleNow(target, groupId) {
 
 // ── 出站格式：这条回复发 markdown 还是纯文本（档位见 config.js: REPLY_FORMATS）──
 //
-// 为什么要有这一层：官方 dsh-qqbot 0.5.5 的回复固定走 `bot.sendMarkdown`
-// （outbound.js:213），报文是 `{markdown, msg_type:2}`；旧版 QQ 客户端不认这个类型，
+// 为什么要有这一层：官方 dsh-qqbot 的回复固定走 `bot.sendMarkdown`
+// （lib/gateway/outbound.js），报文是 `{markdown, msg_type:2}`；旧版 QQ 客户端不认这个类型，
 // 整条只显示「暂不支持该消息类型，请用手机QQ查看」。官方 SDK 的 `markdownSupport`
-// 是构造期的全局布尔（QQBot.js:112），没法按条选，所以只能在出站这一层改写报文。
+// 是构造期的全局布尔（QQBot.js 构造期选项），没法按条选，所以只能在出站这一层改写报文。
 //
 // 判错的代价不对称：判成 markdown 而客户端不认 → 这条消息直接看不见；判成纯文本 →
 // 只是没有排版（代码块、表格的符号会露出来）。所以 auto 档只在「正文有明确的多行
@@ -2296,7 +2469,7 @@ function wantsMarkdown(text) {
  *
  * 官方硬约束：传了 `markdown` 之后 `content` 必须为空（否则 400 / 40034011）；
  * 反过来不显式给 `msg_type` 时，SDK 见到 `markdown` 字段会自己推断成 2
- * （qqbot-nodejs/dist/protocol/api/messages.js:127）。所以两个字段必须一起换。
+ * （qqbot-nodejs/dist/protocol/api/messages.js）。所以两个字段必须一起换。
  */
 function asPlainPayload(opts) {
   const content = typeof opts?.markdown?.content === 'string' ? opts.markdown.content : ''
@@ -2419,15 +2592,21 @@ function patchClass(QQBot, logger) {
         } catch {
           // 注入失败就当这条没有历史
         }
-        try {
-          // 被摘掉的图片留个占位符（或 reader 产出的文字）：不然 agent 看到的就是
-          // 一条「什么都没有」的消息。放在看门狗登记之后，正文前缀不受影响。
-          applyImageText(ctx?.message, ctx?.message?.suiteImageText)
-        } catch {
-          // 补不上不影响这条消息本身
+        // inject 档：图片说明与历史图片召回块改走注入通道（素材已在
+        // injectGroupHistory → stashMessageContext 里暂存），正文不再追加。
+        const historyMode = historyModeOf(current.historyConfig)
+        if (historyMode !== 'inject') {
+          try {
+            // 被摘掉的图片留个占位符（或 reader 产出的文字）：不然 agent 看到的就是
+            // 一条「什么都没有」的消息。放在看门狗登记之后，正文前缀不受影响。
+            applyImageText(ctx?.message, ctx?.message?.suiteImageText)
+          } catch {
+            // 补不上不影响这条消息本身
+          }
         }
         try {
           // 同一批里被让位的其他引用：协议层一条消息只挂一个引用，剩下的当普通文字补。
+          // 属于「本次消息」自身的澄清，两种注入档也照旧留在正文。
           applyDroppedQuotes(current, ctx?.message)
         } catch {
           // 补不上不影响这条消息本身
@@ -2438,11 +2617,13 @@ function patchClass(QQBot, logger) {
         } catch {
           // 补不上不影响这条消息本身
         }
-        try {
-          // 历史图片路径：同样只能追加在末尾（看门狗按正文子串配对，前缀不能动）。
-          applyRecallBlock(current, ctx)
-        } catch {
-          // 注入失败就当这条没有历史图片
+        if (historyMode !== 'inject') {
+          try {
+            // 历史图片路径：同样只能追加在末尾（看门狗按正文子串配对，前缀不能动）。
+            applyRecallBlock(current, ctx)
+          } catch {
+            // 注入失败就当这条没有历史图片
+          }
         }
         try {
           logCurrentImages(current, ctx)
@@ -2472,6 +2653,12 @@ function patchClass(QQBot, logger) {
       // 它本意是沉默，只是把决策标签当成了话，这里按「不说话」处理。
       if (isIdleLabel(active(), scope, targetId, text)) {
         dropQuiet(active(), scope, targetId, text, 'idle-label-drop')
+        return Promise.resolve(undefined)
+      }
+      // 沉默协议：agent 决定不说话时输出 SILENCE_TOKEN（见 prompts.js），
+      // 精确整条匹配就吞掉，群里完全看不到，等于空输出。必须放在 isNonReply 之前。
+      if (isSilenceToken(text)) {
+        dropQuiet(active(), scope, targetId, text, 'silence-token-drop')
         return Promise.resolve(undefined)
       }
       // 「不说话」的正规表达是空输出；模型偶尔改用一句说明来代替，
@@ -2517,6 +2704,10 @@ function patchClass(QQBot, logger) {
     proto.sendText = function sendText(target, content) {
       if (isIdleLabel(active(), target?.scope, target?.targetId, content)) {
         dropQuiet(active(), target?.scope, target?.targetId, content, 'idle-label-drop')
+        return Promise.resolve(undefined)
+      }
+      if (isSilenceToken(content)) {
+        dropQuiet(active(), target?.scope, target?.targetId, content, 'silence-token-drop')
         return Promise.resolve(undefined)
       }
       if (isNonReply(content)) {
@@ -2655,7 +2846,7 @@ async function install(ctx) {
  *
  * 为什么需要它：`startup` 在两次 await 之后才写，apply 在它之前抛错或挂起时，
  * debug.log 里就只剩 `suite-ready`（那是套件本体的日志），看起来像「热更没发生」。
- * 2026-11-22 实际踩过：只有 suite-ready、没有 startup/gate-install，重启才恢复。
+ * 实际踩过：只有 suite-ready、没有 startup/gate-install，重启才恢复。
  * stage 判读见 AGENTS.md §8.3.2：enter → configured → startup → gate-install。
  */
 function gateLog(suite, stage, extra = {}) {
