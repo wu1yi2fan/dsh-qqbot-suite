@@ -36,9 +36,11 @@ import {
   historyLogPathOf,
   idleRecentPathOf,
   imageIndexPathOf,
+  autoGroupTools,
   loadConfig,
   logsDirOf,
   managedWorkspaces,
+  materializeGroupAllow,
   mediaDirOf,
   missesPathOf,
   normalizeConfig,
@@ -47,7 +49,6 @@ import {
   profileDirOf,
   semanticLogPathOf,
   settingsPathOf,
-  writeBotWorkspace,
   writeFileAtomic,
   writeConfig,
 } from './config.js'
@@ -294,9 +295,13 @@ function watchMediaRefs(ctx, suite) {
  *   - order 91：冷场那一轮的「先看图」例外段（`fireIdle` 打标记才追加）；
  *   - order 92：沉默协议，每轮群聊都追加「不说话就输出口令」（scope 判据见下）。
  *
- * 官方 `im-qqbot` 就是在同一个 waterfall 里注入群提示词的
- * （`session-manager.js: registerScopePromptInjection()`，`order: 90`），
- * 这里紧跟其后。判据是 `context.agent`（官方也是这么认会话的）：
+ * 历史注：官方 0.5.5 及以前在同一 waterfall 里以 `order: 90` 注入群提示词
+ * （`registerScopePromptInjection`），这里挂 91/92 是刻意紧跟其后。0.5.6 起官方
+ * 改走 prompt/install.js 的 `service.section`（order 400/440/460），waterfall
+ * 里不再有那个 90 段；本钩子只依赖宿主事件本身，照常工作，只是段落相对位置
+ * 变成了「在官方场景提示词之前」——例外段/沉默段语义独立，先后无影响。
+ *
+ * 判据是 `context.agent`（官方也是这么认会话的）：
  * 注册在根 ctx 才能收到所有 agent 的 assemble。沉默段的 scope 由
  * `isGroupAgent()` 从 agent→群映射判，私聊不注入。
  */
@@ -1513,6 +1518,14 @@ function createSuite(ctx, rawConfig) {
     idleRecent: '',
   }
   let config = loadConfig(rawConfig ?? {}, paths)
+  // 迁移 + 展现：老配置里没有自动条目（旧版 read_image 是运行时隐式追加的，页面上看不到）。
+  // 这里在**内存里**物化一次，设置页立刻展示真实生效清单；落盘交给下一次保存
+  // （materializeGroupAllow 幂等，重复物化无害）。self 子插件的 apply 可能排在套件
+  // 之后，启动时的 selfActive 只能尽力而为——以保存时的重算为准。
+  config.guard.allow = materializeGroupAllow(
+    config.guard.allow,
+    autoGroupTools(config.image.mode, isSelfActive()),
+  )
   applyLogPaths(paths, rawConfig)
   const listeners = new Set()
   const runtime = {
@@ -2423,17 +2436,19 @@ function createSuite(ctx, rawConfig) {
           : {}),
       })
 
-      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
-      if (workspace !== '') {
-        mkdirSync(workspace, { recursive: true })
-        // 只写不比：`writeBotWorkspace` 自己会先读后算，内容没变直接 no-op，
-        // 省掉保存前那一趟「为了比而读宿主配置」。
-        writeBotWorkspace(paths.patch, workspace)
-        // 存的是**配置值**，不是观测值：机器人在跑的那份会话还在旧目录
-        // （要 /new 才搬），所以 `botWorkspace` 不能在这里动——否则页面会
-        // 显示一个机器人其实没用上的目录。
-        runtime.officialCwd = workspace
-      }
+      // 工作区（im-qqbot.cwd）不再由本套件代写：官方 dsh-qqbot 0.5.6 起设置页
+      // 可以直接修改「Agent 工作目录」，写宿主的 cordis.patch.yml 这件事交还给
+      // 官方实现（它对自己的条目结构负责）。套件只经 loader 读配置值做展示与
+      // guard 判定（见 gate.js 的 officialQqbotFacts / noteOfficialCwd）。
+
+      // 自动条目**显式写进清单**：清单 = 用户条目 ∪ 当前该有的自动条目（agent 档
+      // → read_image + qqbot_describe_image；self 组件启用 → qqbot_bot_profile）。
+      // 模式切走 / 组件关闭时自动条目随之移除，用户自己填的条目永远不动——
+      // 页面展示的清单就是真实生效的，没有运行时暗格（见 config.js materializeGroupAllow）。
+      next.guard.allow = materializeGroupAllow(
+        next.guard.allow,
+        autoGroupTools(next.image.mode, isSelfActive()),
+      )
 
       writeConfig(paths.settings, next)
       config = next
@@ -2451,7 +2466,7 @@ function createSuite(ctx, rawConfig) {
       // 工作区：运行期观测值优先（机器人真在哪个目录跑），没观测到就退到官方插件
       // 配置里的 cwd。只读内存里的两个事实，两条都不是「去翻宿主的 patch 文件」：
       // 一个来自 SessionManager，一个来自 loader 的 entry.options。
-      // 页面上的输入框显示**配置值**（它就是写 im-qqbot.cwd 的那个框），
+      // 页面把**配置值**显示成只读文本（0.5.6 起改 cwd 归官方设置页），
       // 机器人实际在哪个目录跑另开一个字段给页面说明差异——两个混成一个的话，
       // 「改了配置但机器人还在旧目录」这件事在页面上就消失了。
       // 两条都是内存事实：一个来自 loader 的 entry.options，一个来自 SessionManager，
@@ -2495,15 +2510,16 @@ function createSuite(ctx, rawConfig) {
           // 机器人当前实际在哪个目录跑（运行期观测值，未建立会话时为空串）。
           // 页面拿它和输入框里的配置值对比，不一致就说明「改了还没 /new」。
           observedWorkspace,
-          // 工作区没配时，im-qqbot 自己回落到进程 cwd（见 dsh-qqbot 的
-          // `dist/config.d.ts`：cwd 缺省回落到进程 cwd）。设置页拿它当输入框
-          // 的占位示例，不在前端写死一条本机路径。反斜杠换成 / 只为显示一致。
+          // 工作区没配时，官方 0.5.6 的缺省是 ~/.dsh-qqbot/workspace（0.5.4 起不再
+          // 跟随进程目录）。这里仍给进程 cwd 当「额外受管目录」的占位示例，
+          // 不在前端写死一条本机路径。反斜杠换成 / 只为显示一致。
           defaultWorkspace: process.cwd().replace(/\\/g, '/'),
           extras: [...config.guard.extras],
           deny: [...config.guard.deny],
-          // 群聊放行清单（用户配的）+ 实际生效清单（自动追加 read_image）。
+          // 群聊放行清单（含保存时物化的自动条目）+ 实际生效清单（应与 allow 一致，
+          // 列出来是给页面做一致性对照的）。
           allow: [...config.guard.allow],
-          groupTools: [...groupAllowedTools(config.image.mode, config.guard.allow)],
+          groupTools: [...groupAllowedTools(config.guard.allow)],
           // 上次建会话时 deny 挂上了哪些、哪几个没成（名字写错时唯一看得见的地方）。
           denyResult: runtime.denyResult,
           managed,

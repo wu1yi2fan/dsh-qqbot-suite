@@ -63,3 +63,24 @@ export function userMessageOf(text) {
   const { createUserMessage } = hostLlm()
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 }
+
+/**
+ * 构造一条「宿主自己发起」的消息（`source: { kind: 'schedule' }`）。
+ *
+ * 形状与官方 `@deepseek-ai/dsh-schedule` 造定时回合的那份完全一致
+ * （dsh-schedule/lib/types/runtime.js:333），官方 dsh-qqbot 0.5.6 的回合归属
+ * （transport/turn-origin.js 的 `INTERNAL_KINDS`）会把它归类为 internal：
+ * 回复按 `forceProactive` 主动推送到 QQ，不走 5 分钟被动窗口，
+ * 也不受 `proactiveDelivery.externalTurns` 策略限制——那扇门只拦 external。
+ *
+ * 冷场补话必须用它：补话的 user 消息不经过官方入站登记，`kind: 'user'` 会被
+ * 判成 external，群聊回合的回复在默认策略（externalTurns='c2c'）下直接被
+ * TurnTracker 丢弃——话在 agent 里说完了，群里永远看不见。
+ *
+ * @param text - 正文。
+ * @returns 官方 user 角色、schedule 来源的消息。
+ */
+export function scheduledMessageOf(text) {
+  const { createUserMessage } = hostLlm()
+  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'schedule' } })
+}
