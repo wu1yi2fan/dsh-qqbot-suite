@@ -88,6 +88,20 @@ function cleanPromptOverrides(input) {
 export const IMAGE_MODES = ['ignore', 'placeholder', 'agent']
 
 /**
+ * 会话内图片重放管理的三档（见 images-offload.js）。只对群聊会话生效：
+ *
+ * - `off`（默认）：不管——历史图片按官方默认机制处理（模型声明支持看图时全部随请求重放）；
+ * - `all`：所有群聊会话生效；
+ * - `groups`：只对 `image.replay.groups` 里列出的群生效。
+ *
+ * 背景：agent 读过的图会以图片块留在会话历史里（dsh 附件库），声明了图片输入的模型
+ * 每轮请求都会把这些像素 base64 重放出去。某些供应商（智谱 1301 等）的图片内容审核
+ * 会拦历史图，导致该路由每轮必挂。本功能在请求发出前把超出保留窗口的最老图片
+ * 追加官方 `image/offload` 决策（占位符渲染由官方投影层负责，不可逆、跨模型生效）。
+ */
+export const IMAGE_REPLAY_MODES = ['off', 'all', 'groups']
+
+/**
  * 群里「回复用什么消息类型发」的三档（见 gate.js: replyFormat / wantsMarkdown）。
  *
  * - `auto`（默认）：按正文判断——只有明确的多行结构（代码块 / 表格 / 多条列表 / 标题 / 引用）
@@ -170,6 +184,9 @@ export const LIMITS = {
   semanticMaxTokens: [16, 8192],
   semanticStaleMinutes: [1, 1440],
   mediaMaxFiles: [1, 5000],
+  // 重放窗口上限：keep 张以内的图保持像素重放。上限 200 够宽（官方 pi-ai 默认预算才 50 张），
+  // 1 = 只留最新一张（清理毒图时临时用的档位）。
+  replayKeep: [1, 200],
   watchMs: [3000, 120000],
   historyWindow: [0, 50],
   historyMaxChars: [200, 8000],
@@ -278,6 +295,14 @@ export const DEFAULT_CONFIG = {
     recall: {
       gapMinutes: 1,
       maxImages: 4,
+    },
+    // 会话内图片重放管理（见 images-offload.js；只对群聊会话生效，默认关）。
+    // keep：允许最近多少张图片的原始信息（像素）留在重放窗口里，超出部分
+    // 在请求前被永久转为占位符。0 不是「不清」而是非法值（和 media.maxFiles 同规）。
+    replay: {
+      mode: 'off',
+      groups: [],
+      keep: 15,
     },
   },
   debug: false,
@@ -435,6 +460,18 @@ export function settingsPathOf(config = {}) {
 export function missesPathOf(config = {}) {
   if (typeof config.missesPath === 'string' && config.missesPath.trim() !== '') return config.missesPath.trim()
   return join(suiteProfileDirOf(config), 'misses.json')
+}
+
+/** 群名 ↔ 群 ID 记录（图片重放管理勾选列表的数据源，见 group-names.js）：跟设置同目录。 */
+export function groupNamesPathOf(config = {}) {
+  if (typeof config.groupNamesPath === 'string' && config.groupNamesPath.trim() !== '') return config.groupNamesPath.trim()
+  return join(suiteProfileDirOf(config), 'group-names.json')
+}
+
+/** 最近发言者 昵称 ↔ 发送者 ID 记录（斜杠名单勾选列表的数据源，见 sender-names.js）：跟设置同目录。 */
+export function senderNamesPathOf(config = {}) {
+  if (typeof config.senderNamesPath === 'string' && config.senderNamesPath.trim() !== '') return config.senderNamesPath.trim()
+  return join(suiteProfileDirOf(config), 'sender-names.json')
 }
 
 /**
@@ -609,6 +646,7 @@ export function normalizeConfig(input = {}) {
   const idle = source.idle !== null && typeof source.idle === 'object' ? source.idle : {}
   const image = source.image !== null && typeof source.image === 'object' ? source.image : {}
   const recall = image.recall !== null && typeof image.recall === 'object' ? image.recall : {}
+  const replay = image.replay !== null && typeof image.replay === 'object' ? image.replay : {}
   const promptOverrides = source.promptOverrides !== null && typeof source.promptOverrides === 'object'
     ? source.promptOverrides
     : {}
@@ -633,6 +671,21 @@ export function normalizeConfig(input = {}) {
           recall.maxImages,
           DEFAULT_CONFIG.image.recall.maxImages,
           ...LIMITS.recallMaxImages,
+        ),
+      },
+      replay: {
+        // 三档（IMAGE_REPLAY_MODES）：非法值退回 'off'——宁可不管理也不能误伤历史。
+        mode: IMAGE_REPLAY_MODES.includes(replay.mode)
+          ? replay.mode
+          : DEFAULT_CONFIG.image.replay.mode,
+        // 群 ID 清单：与 slash.allowIds 同源清洗（trim / 去重 / 上限 50）。
+        groups: cleanIds(replay.groups, 50),
+        // 下限锁死 1：keep = 0 会让所有历史图全变占位符（语义太极端），不放开；
+        // 非法输入回退默认 15，而不是夹成 1（同 media.maxFiles 的教训，见 §7 数值钳制）。
+        keep: intAtLeastOne(
+          replay.keep,
+          DEFAULT_CONFIG.image.replay.keep,
+          LIMITS.replayKeep[1],
         ),
       },
     },

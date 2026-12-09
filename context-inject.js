@@ -167,6 +167,17 @@ export function isGroupAgent(agent) {
   return agentGroups.get(agent) !== undefined
 }
 
+/**
+ * 这个 agent 绑定的群 ID（未绑定返回 undefined，只读）。
+ *
+ * 会话内图片重放管理（images-offload.js）的「指定群聊」档用它做 scope gate：
+ * 与 `bindAgentGroup` 同源，绑定时机由 gate.js 的 getOrCreate 补丁保证早于首次请求。
+ */
+export function groupOfAgent(agent) {
+  if (agent === null || typeof agent !== 'object') return undefined
+  return agentGroups.get(agent)
+}
+
 /** 消费一条与本轮匹配的素材；匹配不上返回 null（不注入、也不消费）。 */
 function takeEntry(agent, messages) {
   const claimed = stripMatchBase(claimedTextOf(messages))

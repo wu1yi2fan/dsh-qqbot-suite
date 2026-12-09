@@ -32,6 +32,7 @@ import {
   cleanModelRef,
   debugLogPathOf,
   findOutOfRange,
+  groupNamesPathOf,
   historyLogPathOf,
   idleRecentPathOf,
   imageIndexPathOf,
@@ -42,6 +43,7 @@ import {
   missesPathOf,
   normalizeConfig,
   patchPathOf,
+  senderNamesPathOf,
   profileDirOf,
   semanticLogPathOf,
   settingsPathOf,
@@ -68,6 +70,10 @@ import {
   saveMisses,
 } from './misses.js'
 import { readSemanticLog, semanticRowId } from './semlog.js'
+// 群名 ↔ 群 ID 本地记录（图片重放管理勾选列表的数据源；见 group-names.js）。
+import { loadGroupNames, mergeGroupNames, saveGroupNames } from './group-names.js'
+// 最近发言者 昵称 ↔ ID 本地记录（斜杠名单勾选列表的数据源；见 sender-names.js）。
+import { loadSenderNames, pickRecentSenders, saveSenderNames } from './sender-names.js'
 // 宿主 llm 的取用与封装（语义判断、冷场补话都要造官方的 user 消息），
 // 单独一个文件是因为 gate.js 也要用，不能各写一份。
 import { newAssembler, setHostLlm, userMessageOf } from './host.js'
@@ -86,6 +92,8 @@ import {
   isGroupAgent,
   resetContextInject,
 } from './context-inject.js'
+// 会话内图片重放管理（pre-step 钩子；见 images-offload.js；越界操作，用户已确认）。
+import { installImageOffload } from './images-offload.js'
 
 export const name = 'qqbot-suite'
 
@@ -100,6 +108,11 @@ const BOT_NAME_PATH = '/api/qqbot-suite/bot-name'
 const HEALTH_PATH = '/api/qqbot-suite/health'
 // 设置页「冷场 → 立即回复」：现在就对这个群触发一次冷场（不等阈值 / 冷却 / 日上限）。
 const IDLE_FIRE_PATH = '/api/qqbot-suite/idle/fire'
+// 设置页「图片重放管理 → 生效群聊」的勾选保存：只写 image.replay.groups 一个字段。
+const REPLAY_GROUPS_PATH = '/api/qqbot-suite/image-replay-groups'
+// 设置页「允许使用 / 的发送者 ID」：刷新最近发言者 + 勾选保存（只写 slash.allowIds 一个字段）。
+const SENDER_REFRESH_PATH = '/api/qqbot-suite/sender-names/refresh'
+const SLASH_IDS_PATH = '/api/qqbot-suite/slash-allow-ids'
 /** 群健康手动刷新的最小间隔（两个接口都是 30 QPM，一分钟一次留足余量）。 */
 const HEALTH_MIN_INTERVAL_MS = 60_000
 /** 最多查几个群：历史里最近出现过的前 N 个。 */
@@ -1490,6 +1503,8 @@ function createSuite(ctx, rawConfig) {
     patch: patchPathOf(rawConfig ?? {}),
     mediaDir: mediaDirOf(rawConfig ?? {}),
     misses: missesPathOf(rawConfig ?? {}),
+    groupNames: groupNamesPathOf(rawConfig ?? {}),
+    senderNames: senderNamesPathOf(rawConfig ?? {}),
     logsDir: '',
     debugLog: '',
     semanticLog: '',
@@ -2055,8 +2070,10 @@ function createSuite(ctx, rawConfig) {
       const wait = runtime.groupHealth.attemptAt + HEALTH_MIN_INTERVAL_MS - now
       if (wait > 0) return { throttled: true, retryAfterMs: wait, health: healthStatus() }
       runtime.groupHealth.attemptAt = now
+      let freshGroups = []
       try {
         const groups = await fetchGroupHealth()
+        freshGroups = groups
         runtime.groupHealth = { at: Date.now(), attemptAt: now, error: '', groups }
       } catch (error) {
         // 失败不动 `at`：页面要能区分「上次成功是什么时候」和「这次为什么没成」。
@@ -2066,7 +2083,38 @@ function createSuite(ctx, rawConfig) {
           error: error instanceof Error ? error.message : String(error),
         }
       }
+      // 顺手把这次查到的「群名 ↔ 群 ID」并进本地记录（勾选列表的数据源，见 group-names.js）：
+      // 只加新群 / 更新改名，从不删除已有记录；写失败不影响健康快照本身。
+      if (freshGroups.length > 0) {
+        try {
+          saveGroupNames(paths.groupNames, mergeGroupNames(loadGroupNames(paths.groupNames), freshGroups).list)
+        } catch {
+          // 记录写失败只在下次刷新重试，健康功能不受影响
+        }
+      }
       return { throttled: false, retryAfterMs: 0, health: healthStatus() }
+    },
+    /** 本地群名记录（设置页「生效群聊」勾选列表）：每次现读，文件很小。 */
+    groupNames() {
+      return loadGroupNames(paths.groupNames)
+    },
+    /**
+     * 刷新「最近发言者」：从落盘历史里倒着找最近发过言的 10 个人，**整份替换**
+     * 记录文件（sender-names.js）。只读本地文件、不发任何请求，所以不需要节流；
+     * 已勾选的人存在配置里，替换不影响他们（页面会把勾选项补显示出来）。
+     */
+    refreshSenderNames() {
+      const entries = readHistoryTail(paths.historyLog, { limit: 300 })
+      const picked = pickRecentSenders(entries)
+      return saveSenderNames(paths.senderNames, picked.map((row) => ({
+        id: row.id,
+        name: row.name,
+        at: row.at > 0 ? new Date(row.at).toISOString() : '',
+      })))
+    },
+    /** 本地发言者记录（设置页「允许使用 /」勾选列表）：每次现读，文件很小。 */
+    senderNames() {
+      return loadSenderNames(paths.senderNames)
     },
     /**
      * 记下这次判断的请求（system + prompt + 模型），只留在内存里。
@@ -2498,6 +2546,10 @@ function createSuite(ctx, rawConfig) {
         media: suite.mediaStatus(),
         // 群健康：缓存值。页面进站直接显示，要新数据点「刷新」（后端一分钟一次）。
         health: healthStatus(),
+        // 群名 ↔ 群 ID 本地记录（图片重放管理勾选列表）：现读，文件很小。
+        groupNames: loadGroupNames(paths.groupNames),
+        // 最近发言者 昵称 ↔ ID 本地记录（斜杠名单勾选列表）：现读，文件很小。
+        senderNames: loadSenderNames(paths.senderNames),
         model: selection === undefined ? null : `${selection.provider}/${selection.model}`,
         // custom = 设置页手动指定；default = 跟随「设置 → 模型」；null = 没有可用模型。
         modelSource: selection === undefined ? null : (configured === undefined ? 'default' : 'custom'),
@@ -2766,9 +2818,94 @@ function installRoutes(ctx, suite) {
             },
           }, 429)
         }
-        return json({ ok: true, health: result.health })
+        return json({ ok: true, health: result.health, groupNames: suite.groupNames() })
       },
     }), 'qqbot-suite: health route')
+
+    // 图片重放管理「生效群聊」的勾选保存：只写 image.replay.groups 一个字段，勾选即存。
+    // mode / keep 用服务端当前值——勾选不该顺手把页面上没点保存的其它改动一起存进去。
+    // 归一化（cleanIds、上限 50）由 suite.save → normalizeConfig 统一做，这里不再写一份。
+    connectionCtx.effect(() => connection.fetch.register({
+      path: REPLAY_GROUPS_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          body = {}
+        }
+        if (!Array.isArray(body?.groups)) {
+          return json({
+            ok: false,
+            error: { code: 'invalid-body', message: '需要一个 { groups: [...] } 请求体。' },
+          }, 400)
+        }
+        try {
+          const current = suite.current()
+          const replay = current?.image?.replay ?? {}
+          await suite.save({
+            image: { replay: { ...replay, groups: body.groups } },
+          })
+          return json({ ok: true, groups: suite.current()?.image?.replay?.groups ?? [] })
+        } catch (error) {
+          return json({
+            ok: false,
+            error: { code: 'write-failed', message: error instanceof Error ? error.message : String(error) },
+          }, 500)
+        }
+      },
+    }), 'qqbot-suite: image-replay-groups route')
+
+    // 「允许使用 /」名单的刷新：读本地历史找最近发言的 10 个人，整份替换记录文件。
+    // 只读本地文件不发请求，不需要节流；失败按 500 报给页面显示。
+    connectionCtx.effect(() => connection.fetch.register({
+      path: SENDER_REFRESH_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          return json({ ok: true, senders: suite.refreshSenderNames() })
+        } catch (error) {
+          return json({
+            ok: false,
+            error: { code: 'refresh-failed', message: error instanceof Error ? error.message : String(error) },
+          }, 500)
+        }
+      },
+    }), 'qqbot-suite: sender-names refresh route')
+
+    // 「允许使用 /」的勾选保存：只写 slash.allowIds 一个字段，勾选即存。
+    // 归一化（cleanIds、上限 50）由 suite.save → normalizeConfig 统一做。
+    connectionCtx.effect(() => connection.fetch.register({
+      path: SLASH_IDS_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          body = {}
+        }
+        if (!Array.isArray(body?.ids)) {
+          return json({
+            ok: false,
+            error: { code: 'invalid-body', message: '需要一个 { ids: [...] } 请求体。' },
+          }, 400)
+        }
+        try {
+          await suite.save({ slash: { allowIds: body.ids } })
+          return json({ ok: true, ids: suite.current()?.slash?.allowIds ?? [] })
+        } catch (error) {
+          return json({
+            ok: false,
+            error: { code: 'write-failed', message: error instanceof Error ? error.message : String(error) },
+          }, 500)
+        }
+      },
+    }), 'qqbot-suite: slash-allow-ids route')
 
     // 语义调试：把最近一次真实判断原样重发一次，保留 thinking。
     // 只返回结果，不落日志、不动计数、不影响真实判定。
@@ -2879,6 +3016,8 @@ export function apply(ctx, config = {}) {
   // 越界操作，用户已确认）。body 档下钩子读到档位后直接放行，
   // 等价于没装。order91 的冷场例外段是另一层（system 段），保持不动。
   const contextInjectInstalled = installContextInject(ctx, suite)
+  // 会话内图片重放管理：默认 off，off 时钩子里第一行就退（见 images-offload.js）。
+  const imageOffloadInstalled = installImageOffload(ctx, suite)
   ctx.logger?.info?.(`[qqbot-suite] settings: ${suite.paths.settings}`)
   // 启动时把「这一轮到底带了什么配置」记一条：重载后配置没换是常见坑
   // （模块重跑了但服务实例还是旧的），有这条一眼能看出来。
@@ -2886,8 +3025,11 @@ export function apply(ctx, config = {}) {
     reason: 'suite-ready',
     allow: true,
     imageMode: suite.current()?.image?.mode,
+    imageReplayMode: suite.current()?.image?.replay?.mode,
+    imageReplayKeep: suite.current()?.image?.replay?.keep,
     // 注入通道：装上了才会在 hybrid/inject 档生效；false = 宿主不认 pre-step 事件
     contextInject: contextInjectInstalled,
+    imageOffload: imageOffloadInstalled,
     historyMode: suite.current()?.history?.mode,
     settings: suite.paths.settings,
   })
@@ -2935,5 +3077,7 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   installContextInject,
   resetContextInject,
   contextQueueSnapshot,
+  // 会话内图片重放管理（images-offload.js）
+  installImageOffload,
   }
   : undefined

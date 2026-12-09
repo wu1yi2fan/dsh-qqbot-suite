@@ -56,6 +56,11 @@ window.__ModuleLoader__.load({
     const HEALTH_PATH = '/api/qqbot-suite/health'
     // 冷场「立即回复」：把某个群最后一条消息按冷场链路现在就交给 agent。
     const IDLE_FIRE_PATH = '/api/qqbot-suite/idle/fire'
+    // 图片重放管理「生效群聊」的勾选保存：只写 image.replay.groups 一个字段，勾选即存。
+    const REPLAY_GROUPS_PATH = '/api/qqbot-suite/image-replay-groups'
+    // 「允许使用 /」名单：刷新最近发言者 + 勾选保存（只写 slash.allowIds 一个字段）。
+    const SENDER_REFRESH_PATH = '/api/qqbot-suite/sender-names/refresh'
+    const SLASH_IDS_PATH = '/api/qqbot-suite/slash-allow-ids'
 
     /** 下拉里「手动填写」的哨兵值：不会和真实的 `provider/model` 撞。 */
     const MODEL_MANUAL = '__manual__'
@@ -483,6 +488,12 @@ window.__ModuleLoader__.load({
       placeholder: '只留占位符',
       agent: '模型识别',
     }
+    // 会话内图片重放管理（后端 config.js: IMAGE_REPLAY_MODES）。默认关。
+    const REPLAY_MODES = [
+      { value: 'off', label: '关闭' },
+      { value: 'all', label: '所有群聊生效' },
+      { value: 'groups', label: '指定群聊生效' },
+    ]
 
     // 冷场模式（后端 config.js / idle.js：IDLE_MODES）。三种共用同一个触发器，
     // 区别只在触发后的动作；只有 chain 里「接上」和「找话题」先后生效。
@@ -987,6 +998,12 @@ window.__ModuleLoader__.load({
       const [idleFireNote, setIdleFireNote] = react.useState(null)
       const [wakeWords, setWakeWords] = react.useState('')
       const [slashIds, setSlashIds] = react.useState('')
+      // 「允许使用 /」勾选列表：本地发言者记录（state.senderNames 下发）+ 刷新 / 保存的就地提示。
+      const [senderNames, setSenderNames] = react.useState([])
+      const [senderBusy, setSenderBusy] = react.useState(false)
+      const [senderNote, setSenderNote] = react.useState(null)
+      const [slashSaveBusy, setSlashSaveBusy] = react.useState(false)
+      const [slashSaveNote, setSlashSaveNote] = react.useState(null)
       const [imageMode, setImageMode] = react.useState('placeholder')
       // 回复消息类型：auto = 按正文判断（默认），text / markdown = 不判断。
       const [replyFormat, setReplyFormat] = react.useState('auto')
@@ -999,6 +1016,18 @@ window.__ModuleLoader__.load({
       // 历史图片召回：相邻间隔超过多少分钟算两批、单轮最多给 agent 几张。
       const [recallGap, setRecallGap] = react.useState('1')
       const [recallMax, setRecallMax] = react.useState('4')
+      // 会话内图片重放管理（强力管理）：三档开关 + 生效群 ID 清单 + 重放窗口大小。
+      // 默认关；keep 默认 15 与后端 DEFAULT_CONFIG 一致。
+      const [replayMode, setReplayMode] = react.useState('off')
+      const [replayGroups, setReplayGroups] = react.useState('')
+      const [replayKeep, setReplayKeep] = react.useState('15')
+      // 「生效群聊」勾选列表：本地群名记录（state.groupNames 下发）+ 刷新 / 保存的就地提示。
+      // replaySaveBusy 勾选期间全局禁用：两次保存写同一个 settings.json，串行最省心。
+      const [groupNames, setGroupNames] = react.useState([])
+      const [replayNamesBusy, setReplayNamesBusy] = react.useState(false)
+      const [replayNamesNote, setReplayNamesNote] = react.useState(null)
+      const [replaySaveBusy, setReplaySaveBusy] = react.useState(false)
+      const [replaySaveNote, setReplaySaveNote] = react.useState(null)
       const [histMode, setHistMode] = react.useState('body')
       const [histWindow, setHistWindow] = react.useState('20')
       const [histChars, setHistChars] = react.useState('2000')
@@ -1113,6 +1142,8 @@ window.__ModuleLoader__.load({
         setSelfActive(next.selfActive === true)
         setWakeWords((next.wakeWords ?? []).join('\n'))
         setSlashIds((next.slash?.allowIds ?? []).join('\n'))
+        // 本地发言者记录：跟着 state 快照走（斜杠名单勾选列表的数据源）。
+        setSenderNames(Array.isArray(next.senderNames) ? next.senderNames : [])
         setImageMode(next.image?.mode ?? 'placeholder')
         setDebug(next.debug === true)
         setMaxHistory(String(next.semantic?.maxHistory ?? 12))
@@ -1120,6 +1151,9 @@ window.__ModuleLoader__.load({
         setMaxFiles(String(next.media?.maxFiles ?? 100))
         setRecallGap(String(next.image?.recall?.gapMinutes ?? 1))
         setRecallMax(String(next.image?.recall?.maxImages ?? 4))
+        setReplayMode(next.image?.replay?.mode ?? 'off')
+        setReplayGroups((next.image?.replay?.groups ?? []).join('\n'))
+        setReplayKeep(String(next.image?.replay?.keep ?? 15))
         setHistMode(HISTORY_MODE_OPTIONS.some((item) => item.value === next.history?.mode)
           ? next.history.mode
           : 'body')
@@ -1165,6 +1199,8 @@ window.__ModuleLoader__.load({
         setAllow((next.guard?.allow ?? []).join('\n'))
         // 群健康是缓存值，保存/刷新后跟着重绘。
         setHealth(next.health ?? null)
+        // 本地群名记录：跟着 state 快照走（勾选列表的数据源）。
+        setGroupNames(Array.isArray(next.groupNames) ? next.groupNames : [])
         setPromptCatalog(Array.isArray(next.promptCatalog) ? next.promptCatalog : [])
         setPromptGroups(Array.isArray(next.promptGroups) ? next.promptGroups : [])
         setPromptOverrides(next.promptOverrides !== null && typeof next.promptOverrides === 'object'
@@ -1246,6 +1282,8 @@ window.__ModuleLoader__.load({
           const response = await fetch(HEALTH_PATH, { credentials: 'same-origin', cache: 'no-store' })
           const data = await response.json().catch(() => null)
           if (data?.health !== undefined && data.health !== null) setHealth(data.health)
+          // 刷新顺手把服务端合并后的群名记录带回来（勾选列表跟着换新）。
+          if (Array.isArray(data?.groupNames)) setGroupNames(data.groupNames)
           if (response.ok && data?.ok === true) {
             setHealthNote({ kind: 'ok', text: '已刷新' })
           } else if (response.status === 429) {
@@ -1261,6 +1299,121 @@ window.__ModuleLoader__.load({
           setHealthNote({ kind: 'error', text: `刷新失败：${error instanceof Error ? error.message : String(error)}` })
         } finally {
           setHealthBusy(false)
+        }
+      }
+
+      // 「生效群聊」勾选列表的刷新：与「群健康」同一个接口（同一个节流、同一个合并），
+      // 但只更新群名记录，不动表单——和 refreshIdle 同一个理由（不冲掉没保存的改动）。
+      const refreshReplayNames = async () => {
+        if (replayNamesBusy) return
+        setReplayNamesBusy(true)
+        setReplayNamesNote(null)
+        try {
+          const response = await fetch(HEALTH_PATH, { credentials: 'same-origin', cache: 'no-store' })
+          const data = await response.json().catch(() => null)
+          if (data?.health !== undefined && data.health !== null) setHealth(data.health)
+          if (Array.isArray(data?.groupNames)) setGroupNames(data.groupNames)
+          if (response.ok && data?.ok === true) {
+            setReplayNamesNote({ kind: 'ok', text: '已把最近聊过的群并入记录' })
+          } else if (response.status === 429) {
+            const secs = Math.max(1, Math.ceil((data?.retryAfterMs ?? 60000) / 1000))
+            setReplayNamesNote({
+              kind: 'warn',
+              text: `${data?.error?.message ?? '刷新太快'}（${secs} 秒后可以再刷）`,
+            })
+          } else {
+            setReplayNamesNote({ kind: 'error', text: data?.error?.message ?? `刷新失败（HTTP ${response.status}）` })
+          }
+        } catch (error) {
+          setReplayNamesNote({ kind: 'error', text: `刷新失败：${error instanceof Error ? error.message : String(error)}` })
+        } finally {
+          setReplayNamesBusy(false)
+        }
+      }
+
+      // 勾选即生效：只把 image.replay.groups 发给后端单字段保存（REPLAY_GROUPS_PATH），
+      // 不走底部保存条——那会整份提交表单，把没保存的其它改动一起存进去。
+      // 本地表单状态同步更新：保存条里的「保存」用同一份数据，两边永远对得上。
+      const toggleReplayGroup = async (id) => {
+        if (replaySaveBusy) return
+        const current = toList(replayGroups)
+        const wanted = current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+        setReplayGroups(wanted.join('\n'))
+        setReplaySaveBusy(true)
+        setReplaySaveNote(null)
+        try {
+          const response = await fetch(REPLAY_GROUPS_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ groups: wanted }),
+          })
+          const data = await response.json().catch(() => null)
+          if (response.ok && data?.ok === true) {
+            // 回填后端归一化后的清单：被 cleanIds 丢掉的脏行当场消失，两边对得上。
+            setReplayGroups((Array.isArray(data.groups) ? data.groups : wanted).join('\n'))
+            setReplaySaveNote({ kind: 'ok', text: '已生效' })
+          } else {
+            setReplaySaveNote({ kind: 'error', text: data?.error?.message ?? `保存失败（HTTP ${response.status}）` })
+          }
+        } catch (error) {
+          setReplaySaveNote({ kind: 'error', text: `保存失败：${error instanceof Error ? error.message : String(error)}` })
+        } finally {
+          setReplaySaveBusy(false)
+        }
+      }
+
+      // 「允许使用 /」名单的刷新：后端读本地历史找最近发言的 10 个人，整份替换记录。
+      // 已勾选的人存在配置里，替换不影响他们（不在新记录里的勾选项照常显示）。
+      const refreshSenders = async () => {
+        if (senderBusy) return
+        setSenderBusy(true)
+        setSenderNote(null)
+        try {
+          const response = await fetch(SENDER_REFRESH_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+          })
+          const data = await response.json().catch(() => null)
+          if (response.ok && data?.ok === true) {
+            setSenderNames(Array.isArray(data.senders) ? data.senders : [])
+            setSenderNote({ kind: 'ok', text: '已用最近发言的 10 个人替换记录' })
+          } else {
+            setSenderNote({ kind: 'error', text: data?.error?.message ?? `刷新失败（HTTP ${response.status}）` })
+          }
+        } catch (error) {
+          setSenderNote({ kind: 'error', text: `刷新失败：${error instanceof Error ? error.message : String(error)}` })
+        } finally {
+          setSenderBusy(false)
+        }
+      }
+
+      // 勾选即生效：只把 slash.allowIds 发给后端单字段保存，不走底部保存条（同一理由）。
+      const toggleSlashSender = async (id) => {
+        if (slashSaveBusy) return
+        const current = toList(slashIds)
+        const wanted = current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+        setSlashIds(wanted.join('\n'))
+        setSlashSaveBusy(true)
+        setSlashSaveNote(null)
+        try {
+          const response = await fetch(SLASH_IDS_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ids: wanted }),
+          })
+          const data = await response.json().catch(() => null)
+          if (response.ok && data?.ok === true) {
+            setSlashIds((Array.isArray(data.ids) ? data.ids : wanted).join('\n'))
+            setSlashSaveNote({ kind: 'ok', text: '已生效' })
+          } else {
+            setSlashSaveNote({ kind: 'error', text: data?.error?.message ?? `保存失败（HTTP ${response.status}）` })
+          }
+        } catch (error) {
+          setSlashSaveNote({ kind: 'error', text: `保存失败：${error instanceof Error ? error.message : String(error)}` })
+        } finally {
+          setSlashSaveBusy(false)
         }
       }
 
@@ -1480,6 +1633,11 @@ window.__ModuleLoader__.load({
                   gapMinutes: numberOf(recallGap, 1),
                   maxImages: numberOf(recallMax, 4),
                 },
+                replay: {
+                  mode: replayMode,
+                  groups: toList(replayGroups),
+                  keep: numberOf(replayKeep, 15),
+                },
               },
               reply: {
                 format: replyFormat,
@@ -1676,6 +1834,41 @@ window.__ModuleLoader__.load({
         : code === 'proactive_off'
           ? '未开启“允许主动发送消息“权限，冷场回复功能无法生效'
           : code)
+      // 图片重放管理「生效群聊」的勾选列表：本地群名记录为主；配置里已有但记录里没有的
+      // （手填过的旧 ID）也列出来，免得「看不见但还在生效」。记录按 id 去重（合并逻辑
+      // 不该出重复，保险起见）；未勾选的记录行只是展示，勾上才写进配置。
+      const replayGroupsList = toList(replayGroups)
+      const replayItems = (() => {
+        const seen = new Set()
+        const rows = []
+        for (const row of groupNames) {
+          const id = typeof row?.id === 'string' ? row.id : ''
+          if (id === '' || seen.has(id)) continue
+          seen.add(id)
+          rows.push({ id, label: typeof row.name === 'string' && row.name !== '' ? row.name : id, checked: replayGroupsList.includes(id) })
+        }
+        for (const id of replayGroupsList) {
+          if (!seen.has(id)) rows.push({ id, label: `（记录里没有）${id}`, checked: true })
+        }
+        return rows
+      })()
+      // 「允许使用 /」的勾选列表：最近发言者记录为主；配置里已有但不在记录里的
+      // （刷新被替换掉 / 手填过的）也列出来——已勾选的人永远不能因为刷新而消失。
+      const slashIdsList = toList(slashIds)
+      const senderItems = (() => {
+        const seen = new Set()
+        const rows = []
+        for (const row of senderNames) {
+          const id = typeof row?.id === 'string' ? row.id : ''
+          if (id === '' || seen.has(id)) continue
+          seen.add(id)
+          rows.push({ id, label: typeof row.name === 'string' && row.name !== '' ? row.name : id, checked: slashIdsList.includes(id) })
+        }
+        for (const id of slashIdsList) {
+          if (!seen.has(id)) rows.push({ id, label: `（记录里没有）${id}`, checked: true })
+        }
+        return rows
+      })()
       const recentJudges = Array.isArray(state.semanticRecent) ? state.semanticRecent : []
       // 冷场触发单独一列：它不经过语义判定，不能和上面那份 YES/NO 列表混在一起。
       const idleRecent = Array.isArray(state.idleRecent) ? state.idleRecent : []
@@ -2434,6 +2627,111 @@ window.__ModuleLoader__.load({
           }),
         }) : null,
 
+        // ── 会话内图片重放管理（强力管理）──
+        // agent 读过的图会以图片块留在会话历史里，声明支持看图的模型每轮请求都会把
+        // 这些像素重放出去；某些供应商的图片审核会拦历史图，导致该模型在这个会话上
+        // 每轮必挂。本功能把超出保留窗口的最老图片在请求前转为占位符（不可逆）。
+        h(Row, {
+          title: '会话内图片重放管理',
+          desc: replayMode === 'off'
+            ? '关闭：历史图片按官方默认机制处理。开启后，超出下方数量限制的较老图片会在请求前永久转为占位符，避免被模型供应商的图片审核拦截。'
+            : '已开启：每次请求前检查群聊会话的重放窗口，超出数量限制的最老图片将永久转为占位符（对所有模型生效，不可恢复，调大数量也不会还原）。',
+          control: h(MenuSelect, {
+            id: 'qs-replay-mode',
+            value: replayMode,
+            options: REPLAY_MODES,
+            onChange: setReplayMode,
+            ariaLabel: '会话内图片重放管理',
+          }),
+        }),
+        replayMode !== 'off' ? h(Row, {
+          title: '重放窗口数量',
+          desc: '允许最近多少张图片的原始信息进入会话：只有最新的 N 张图片以原始像素随请求发送，更早的图片转为占位文本（附本地路径，Agent 仍可主动重读）。当前群聊会话里已积累的历史图片会按从老到新的顺序逐轮清理。',
+          control: h(NumberField, {
+            id: 'qs-replay-keep',
+            value: replayKeep,
+            min: 1,
+            max: 200,
+            step: 1,
+            onChange: setReplayKeep,
+            unit: '张',
+          }),
+        }) : null,
+        replayMode === 'groups' ? h(Row, {
+          stacked: true,
+          title: '生效群聊',
+          desc: '勾选立即生效（自动保存，不用点下方保存条）；只有勾选群的会话执行重放管理，其他群聊、私聊和编辑器里的会话不受影响。列表来自本地群名记录，点「刷新群名」把最近聊过的几个群的群名并入记录——已有记录不会被删除；机器人从没收到过消息的群不会出现在这里。群 ID 绑定当前机器人，换机器人（AppID）后要重新勾选。',
+          children: [
+            h('div', {
+              key: 'bar',
+              style: { display: 'flex', alignItems: 'center', gap: '10px' },
+            },
+              h(ActionButton, {
+                variant: 'outline',
+                size: 'sm',
+                disabled: replayNamesBusy,
+                onClick: refreshReplayNames,
+              }, replayNamesBusy ? '刷新中…' : '刷新群名'),
+              h('span', { className: 'qs-desc' },
+                `记录里 ${replayItems.length} 个群 · 已勾选 ${replayGroupsList.length} 个`),
+            ),
+            replayNamesNote === null ? null : h('span', {
+              key: 'note-names',
+              className: replayNamesNote.kind === 'error' ? 'qs-field-err' : 'qs-desc',
+              style: { display: 'block', marginTop: '6px' },
+            }, replayNamesNote.text),
+            replaySaveNote === null ? null : h('span', {
+              key: 'note-save',
+              className: replaySaveNote.kind === 'error' ? 'qs-field-err' : 'qs-desc',
+              style: { display: 'block', marginTop: '6px' },
+            }, replaySaveNote.text),
+            // 固定高度的「textarea 样子」多选列表：群名为主文案，悬停看群 ID。
+            // 内联样式而不是动 CSS 模板串——那是一整个反引号模板，加注释容易踩雷。
+            h('div', {
+              key: 'list',
+              style: {
+                height: '180px',
+                overflowY: 'auto',
+                border: '1px solid var(--qs-line, rgba(128,128,128,0.25))',
+                borderRadius: '8px',
+                padding: '4px 12px',
+                marginTop: '8px',
+              },
+            },
+              replayItems.length === 0
+                ? h('div', { className: 'qs-empty' },
+                  '记录里还没有群。机器人处理过群消息后，点「刷新群名」把最近的群记进来。')
+                : replayItems.map((row) => h('label', {
+                  key: row.id,
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '6px 0',
+                    borderBottom: '1px solid var(--qs-line, rgba(128,128,128,0.15))',
+                    cursor: 'pointer',
+                  },
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: row.checked,
+                    disabled: replaySaveBusy,
+                    onChange: () => toggleReplayGroup(row.id),
+                  }),
+                  h('span', {
+                    style: {
+                      flex: 1,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                    title: row.id,
+                  }, row.label),
+                )),
+            ),
+          ],
+        }) : null,
+
         // ── 媒体缓存（跟着图片走：文件留多久直接决定历史图片能召回几张） ──
         h(GroupTitle, { title: '本地缓存管理' }),
         h(Row, {
@@ -2972,33 +3270,79 @@ window.__ModuleLoader__.load({
           stacked: true,
           title: '允许使用 / 的发送者 ID',
           desc: '群里任何人 @ 一下机器人再发 /new、/model 这类命令，就会直接改掉会话。'
-            + '名单只放你信任的人：其他人的消息在进来之前会先去掉行首的 /，变成普通聊天。留空 = 不限制。',
+            + '名单只放你信任的人：其他人的消息在进来之前会先去掉行首的 /，变成普通聊天。'
+            + '一个都不勾 = 不限制。勾选立即生效（自动保存，不用点下方保存条）。'
+            + '点「刷新最近发言」从本地聊天记录里取最近发言的 10 个人整份替换列表——'
+            + '已勾选的人不会被替换掉；没发过言的人不会出现在记录里。',
           children: [
-            h('textarea', {
-              id: 'qs-slash-ids',
-              key: 'ids',
-              className: 'qs-textarea qs-textarea-mono',
-              value: slashIds,
-              spellCheck: false,
-              placeholder: '从下面「最近一次发送者」或「调试日志」的 senderId 复制\n（每行一个，留空 = 不限制）',
-              onChange: (event) => setSlashIds(event.target.value),
-            }),
-            // 配名单时要抄的 ID 就在同一个分组里，不用滚到页尾的状态块去找。
-            h('p', { className: 'qs-note', key: 'sender' },
-              '最近一次发送者：',
-              h('span', { className: 'qs-mono' },
-                typeof state.lastDecision?.senderId === 'string' && state.lastDecision.senderId !== ''
-                  ? state.lastDecision.senderId
-                  : '暂无（在群里说一句话，或打开调试日志后就有）'
-              )
+            h('div', {
+              key: 'bar',
+              style: { display: 'flex', alignItems: 'center', gap: '10px' },
+            },
+              h(ActionButton, {
+                variant: 'outline',
+                size: 'sm',
+                disabled: senderBusy,
+                onClick: refreshSenders,
+              }, senderBusy ? '刷新中…' : '刷新最近发言'),
+              h('span', { className: 'qs-desc' },
+                `记录里 ${senderItems.length} 人 · 已勾选 ${slashIdsList.length} 人`),
+            ),
+            senderNote === null ? null : h('span', {
+              key: 'note-refresh',
+              className: senderNote.kind === 'error' ? 'qs-field-err' : 'qs-desc',
+              style: { display: 'block', marginTop: '6px' },
+            }, senderNote.text),
+            slashSaveNote === null ? null : h('span', {
+              key: 'note-save',
+              className: slashSaveNote.kind === 'error' ? 'qs-field-err' : 'qs-desc',
+              style: { display: 'block', marginTop: '6px' },
+            }, slashSaveNote.text),
+            h('div', {
+              key: 'list',
+              style: {
+                height: '180px',
+                overflowY: 'auto',
+                border: '1px solid var(--qs-line, rgba(128,128,128,0.25))',
+                borderRadius: '8px',
+                padding: '4px 12px',
+                marginTop: '8px',
+              },
+            },
+              senderItems.length === 0
+                ? h('div', { className: 'qs-empty' },
+                  '记录里还没有人。点「刷新最近发言」从聊天记录里取最近发过言的人；名单留空 = 不限制。')
+                : senderItems.map((row) => h('label', {
+                  key: row.id,
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '6px 0',
+                    borderBottom: '1px solid var(--qs-line, rgba(128,128,128,0.15))',
+                    cursor: 'pointer',
+                  },
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: row.checked,
+                    disabled: slashSaveBusy,
+                    onChange: () => toggleSlashSender(row.id),
+                  }),
+                  h('span', {
+                    style: {
+                      flex: 1,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                    title: row.id,
+                  }, row.label),
+                )),
             ),
             h('p', { className: 'qs-note', key: 'hint1' },
               '群聊里用的是「群成员 openid」，私聊用的是「用户 openid」，同一个人在这两处、不同群里都可能不一样——要放开就都填上。',
               '只去掉行首的 /（@ 标记之后的也算），正文中间的 /（网址、路径）不动。'
-            ),
-            h('p', { className: 'qs-note', key: 'hint2' },
-              '怎么找自己的 ID：先打开下面的「调试日志」，在群里随便说一句话，',
-              '日志里这条记录的 senderId 就是。'
             ),
           ],
         }),
