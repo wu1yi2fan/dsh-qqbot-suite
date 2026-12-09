@@ -1942,15 +1942,13 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
   const chatLike = decision.kind !== 'missed'
   const historyBlock = historyBlockFor(ring, target.historyConfig, chatLike ? { excludeBot: true } : {})
   const ownBlock = chatLike ? ownBlockFor(ring) : ''
-  // 补回和找话题都要把那条自己的图一起给：被拦下的图没进过官方正文，只凭 `[图片×1]`
-  // 它既看不到内容也没法 read_image，实测补回会输出一句「不接」，找话题则聊到别处去。
-  // chain 第二步刻意不给：它的 entry 就是补回那条，图刚给过，再给会退化成重复描述
-  // 同一张图（2026-11-25 查日志 16:21 补回 vs 16:52 链式第二步，后者换角度是更好的结果）。
-  // 补回（missed）把那条消息自己的图一起给：被拦下的图没进过官方正文，只凭
-  // `[图片×1]` 它既看不到内容也没法 read_image，实测补回会输出一句「不接」。
-  // 2026-12-02 收窄：找话题（chat）不再给图——它已不回应那条消息，带图路径反而
-  // 和「别提前面发言」的主指令打架；chain 第二步也不给：它的 entry 就是补回那条，
-  // 图刚给过（2026-11-25 查日志 16:52 那轮）。
+  // 图片策略（2026-12-02 收窄后的最终版）：
+  //   - missed 补回带图：被拦下的图没进过官方正文，只凭 `[图片×1]` 它既看不到
+  //     内容也没法 read_image，实测补回会输出一句「不接」；
+  //   - chat 找话题不带：它已不回应那条消息，带图路径反而和「别提前面发言」的
+  //     主指令打架（更早的版本带过，2026-11-25 起收窄）；
+  //   - chain 第二步不带：它的 entry 就是补回那条，图刚给过，再给会退化成重复
+  //     描述同一张图（2026-11-25 查日志 16:21 补回 vs 16:52 链式第二步）。
   const imageBlock = decision.kind === 'missed'
     ? idleImageBlock(target, groupId, entry, 'idle-recall')
     : ''
@@ -2688,6 +2686,19 @@ async function runGate(ctx, suite) {
   // 重载把旧的 SessionManager 实例接过来了：立刻把它的 cwd 交给套件，
   // 设置页和 guard 不用等群里下一条消息。纯内存读，不碰任何文件。
   noteWorkspaceOf(active(), active().sessionManager)
+  // 同理补一次机器人实例登记：state.bot 是从上一份 state 继承来的进程级事实
+  // （adoptState），而新服务实例的 runtime.bot 重载后是 null。emit 里的捕获条件
+  // `current.bot !== this` 对同一个实例恒为 false——机器人一直在跑、消息一直在
+  // 处理，noteBot 却永远不再触发，设置页「群健康」就一直报
+  // 「还没拿到机器人实例」（2026-12-09 实测：22:59 三连重载后 12 小时都这样）。
+  // 这里直接补登记，不依赖下一条消息。
+  if (state.bot !== null && typeof state.bot === 'object') {
+    try {
+      suite.noteBot(state.bot)
+    } catch {
+      // 记不上不影响闸门；emit 路径还有兜底（见 patchClass 的捕获块）
+    }
+  }
   suite.logDebug?.({
     reason: 'startup',
     allow: true,

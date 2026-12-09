@@ -519,9 +519,16 @@ export function missedBody(entry, historyBlock = '', options = {}) {
  * `（无需回复）`。官方链路只把「空输出」当成不说话（`if (!fullText.trim()) return`），
  * 这些不是空的，所以会原样发进群——2026-11-09 就真发过一条 `[No response needed]`。
  *
+ * `<SILENCE>` 是 beta 沉默协议的口令：旧会话里缓存了「不说话就回 <SILENCE>」的注入段，
+ * 切到 main 后 main 不注入该协议、也没有对应出站判据，2026-12-08 真发进群过一次。
+ * main 曾只补拦截、不引入提示词（那要靠注入通道，属移植功能，见 dev/changes/2026-12.md）；
+ * 2026-12-09 起防冷场护栏句（idle.chat.silent / idle.chat.placeholder /
+ * idle.missed.placeholder）已加入「想沉默就回 <SILENCE>」，出站拦截照旧兜底。
+ *
  * 只在**整条消息就是这个占位**时才算（超过 40 字一律放过），避免误杀正常回答。
  */
 const NON_REPLY_PATTERNS = [
+  /^<SILENCE>$/,
   /^no\s*response\s*(?:is\s*)?needed$/i,
   /^(?:无需|不需要|不用)(?:回复|回应|回答|回话)$/,
   /^(?:没有|无)(?:需要)?(?:回复|回应)的?(?:内容|消息|必要)?$/,
