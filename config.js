@@ -773,8 +773,14 @@ export function normalizeConfig(input = {}) {
     idle: {
       // 默认关：只有设置页明确打开才生效。
       enabled: idle.enabled === true,
-      // 模式三选一；非法值（含已删除的旧字段 recallMissed）一律回退默认。
-      mode: IDLE_MODES.includes(idle.mode) ? idle.mode : DEFAULT_CONFIG.idle.mode,
+      // 模式三选一；非法值一律回退默认。
+      // 已删除的旧字段 `recallMissed` 要在这里认一次：1.0.1 里它表示「补回开关」，
+      // false = 不补回、只找话题，语义等价于新版的 chat。缺 `mode` 时不认它，关过补回
+      // 的人升级后会被静默改回补回（默认 recall），页面上还看不出改过。
+      // 新字段 `mode` 一旦存在就以它为准，旧字段不再参与。
+      mode: IDLE_MODES.includes(idle.mode)
+        ? idle.mode
+        : (idle.recallMissed === false ? 'chat' : DEFAULT_CONFIG.idle.mode),
       minutes: intIn(idle.minutes, DEFAULT_CONFIG.idle.minutes, ...LIMITS.idleMinutes),
       chatMinutes: intIn(
         idle.chatMinutes,

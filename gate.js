@@ -37,7 +37,6 @@ import {
   chatBody,
   chainBody,
   clearColdStart,
-  coldStartAssembly,
   decideIdle,
   historyBlockFor,
   isColdStart,
@@ -1970,8 +1969,8 @@ async function fireIdle(target, manager, groupId, decision, ring, now) {
     typeof target.suite?.copy === 'function' ? target.suite.copy(body) : body,
     slotVars,
   )
-  // 打标记要在 followup 之前：这一轮的 `system-prompt/assemble` 紧接着就会跑，
-  // 标记到了才会追加「先看图」那段例外（见 index.js: watchColdStartPrompt）。
+  // 打标记要在 followup 之前：这一轮的系统提示词组装紧接着就会跑，
+  // 标记到了 section provider 才会给出「先看图」那段例外（见 index.js: installColdStartPrompt）。
   markColdStart(agent)
   // 判词窗口也在这里开，是自动/手动唯一的共用落点，而且一定早于出站——
   // 放在外面（`noteRecallFired` / `noteChatFired` / `noteManualFire`）会让三种动作各开一次、还得各记一遍时序。
@@ -2854,11 +2853,10 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   decideIdle,
   chatBody,
   missedBody,
-  // 冷场那一轮的「先看图」例外：标记 / 清理 / 判定 / 追加的正文
+  // 冷场那一轮的「先看图」例外：标记 / 清理 / 判定 / section 用的文案与名字
   markColdStart,
   clearColdStart,
   isColdStart,
-  coldStartAssembly,
   COLD_START_PROMPT,
   COLD_START_SECTION_NAME,
   historyBlockFor,

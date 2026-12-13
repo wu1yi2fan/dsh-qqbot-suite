@@ -114,7 +114,7 @@ dsh plugin --profile web add github:wu1yi2fan/dsh-qqbot-suite
 - `image.mode: agent` 需要 agent 有读图手段，二选一：挂 `@deepseek-ai/dsh-tool-fs` 提供 `read_image`（主模型直接看图）；或开启官方 0.5.6 设置页的「视觉理解」（`qqbot_describe_image`，走独立配置的视觉模型，输出描述文本）。缺任何一种时的表现：正文里有 `Image: <本地路径>`，但 agent 打不开它。**群聊放行清单由保存流程自动维护**：图片模式为 agent 时自动写入 `read_image` 与 `qqbot_describe_image`，机器人资料组件启用时写入 `qqbot_bot_profile`，条目直接显示在设置页清单里，切走对应状态后自动移除；私聊不受白名单限制。`placeholder` / `ignore` 档位下图片不落盘、正文没有路径，官方视觉理解在群里开了也无图可看。
 - 冷场补话的回复按**主动消息**投递（消息来源对齐官方 `dsh-schedule` 的 scheduled 回合，官方 0.5.6 的回合归属会主动推送到群）；需要在 QQ 开放平台给机器人开通主动消息权限，否则补话在 agent 里说完了、群里看不见。
 - 冷场补话与官方闲置回收的时序：官方 `sessionIdleTimeout` 默认 30 分钟回收会话，套件的冷却默认盖过它；也可以在官方设置里把 `sessionIdleTimeout` 设为 `0`（0.5.6 起支持关闭回收），冷场触发时按需重建会话。
-- 冷场「先看图」例外段与沉默协议挂在宿主的 `system-prompt/assemble` waterfall 上——这是宿主文档标注的不推荐扩展点（官方推荐 `ctx.systemPrompt.section()`），当前宿主仍支持；宿主未来移除 waterfall 时该功能会失效，升级宿主需重验。
+- 冷场「先看图」例外段走宿主推荐的 `ctx.systemPrompt.section()`：注册一个 order 91 的 section，只在冷场那一轮返回文案、其余轮次返回空串；用户改写（「冷场 · 这一轮先看图」）在每次组装时套用。宿主缺少 `systemPrompt` 服务时该段不注入，启动日志会有一条 warn。
 - 斜杠命令权限：官方 0.5.6 新增 `access.commandMode`（所有人／白名单／关闭，按发送者 OpenID 校验，配对码自助加白）。套件的「斜杠命令白名单」语义不同——它把非白名单成员的行首 `/` 去掉、让消息当普通文本处理（不拒绝、只降级）；两者可以只用其一，想用官方的按人拒绝/放行就直接配 `commandMode: allowlist`。
 - `engines.dsh` 是声明性字段，宿主不据此做强制校验；不兼容版本通常能装上、装完才报错。
 

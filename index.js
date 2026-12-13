@@ -72,8 +72,9 @@ import { readSemanticLog, semanticRowId } from './semlog.js'
 // 宿主 llm 的取用与封装（语义判断、冷场补话都要造官方的 user 消息），
 // 单独一个文件是因为 gate.js 也要用，不能各写一份。
 import { newAssembler, setHostLlm, userMessageOf } from './host.js'
-// 冷场那一轮的「先看图」例外段（标记由 gate.js 的 fireIdle 打，这里只负责拼进系统提示词）。
-import { coldStartAssembly, logStampOf } from './idle.js'
+// 冷场那一轮的「先看图」例外段（标记由 gate.js 的 fireIdle 打，这里只负责把它
+// 注册成宿主的一个 prompt section）。
+import { COLD_START_PROMPT, COLD_START_SECTION_NAME, isColdStart, logStampOf } from './idle.js'
 // 群聊放行清单的唯一算法在 guard.js：设置页要显示「实际生效的清单」，
 // 不能在前端或这里再拼一遍（否则改了一边就会对不上）。
 import { groupAllowedTools } from './guard.js'
@@ -272,34 +273,47 @@ function watchMediaRefs(ctx, suite) {
 }
 
 /**
- * 冷场那一轮追加「先看图」例外段。
+ * 冷场那一轮追加「先看图」例外段（走宿主推荐的 `systemPrompt.section()`）。
  *
- * 这里挂宿主 `system-prompt/assemble` waterfall 的 `order: 91`：**只追加、不改
- * 用户写的原文**，也不会影响普通回复——`fireIdle` 没打标记时原样返回。
+ * 为什么不再挂 `system-prompt/assemble`：宿主文档明确不推荐用那个 waterfall
+ * 增删提示词（`dsh-agent-preset` 的 practices：「Do not listen to
+ * system-prompt/assemble ... use ctx.systemPrompt.section()」），官方 0.5.6
+ * 自己也已迁到 section。这里改注册一个常驻 section，**条件放进 provider**：
+ * 不是冷场那一轮就返回空串，空串不贡献内容（官方 `qqbot:persona` /
+ * `qqbot:extra` 同样以空串表示没有这一段）。
  *
- * 历史注：官方 0.5.5 及以前在同一 waterfall 里以 `order: 90` 注入群提示词
- * （`registerScopePromptInjection`），这里挂 91 是刻意紧跟其后。0.5.6 起官方
- * 改走 prompt/install.js 的 `service.section`（order 400/440/460），waterfall
- * 里不再有那个 90 段；本钩子只依赖宿主事件本身，照常工作，只是段落相对位置
- * 变成了「在官方场景提示词之前」——例外段语义独立，先后无影响。
+ * 与迁移前的关系（2026-12-10 在当前宿主 0.2.2-rc.5 上实测）：
+ * - 根 ctx 能 `get('systemPrompt')`，provider 每次 assemble 求值，`context.agent`
+ *   与 `fireIdle` 打标记时是同一个对象，`isColdStart` 判据原样可用；
+ * - `order: 91` 与原来追加的 section 相同，位置不变（官方 section 是 400/440/460）；
+ * - 显式 `interpolate: false`：这一段允许用户在设置页改写，不能把 `{{}}` 当插值；
+ * - 空串 section 会以零长度进入 sections 列表，属正常形态，不是异常。
  *
- * 判据是 `context.agent`（官方也是这么认会话的），不看 scope：
- * 注册在根 ctx 才能收到所有 agent 的 assemble。
+ * 注册一次即常驻，随插件 ctx 卸载自动清理，不需要手动 dispose。
  */
-function watchColdStartPrompt(ctx, suite) {
+function installColdStartPrompt(ctx, suite) {
   try {
-    ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      const assembled = await next()
-      try {
-        // 例外段本身也在设置页可改（「冷场 · 这一轮先看图」），这里把覆盖函数递进去。
-        const merged = coldStartAssembly(assembled, context?.agent, Date.now(),
-          typeof suite?.copy === 'function' ? (text) => suite.copy(text) : null)
-        if (merged !== assembled) suite.logDebug?.({ reason: 'cold-start-prompt', allow: true })
-        return merged
-      } catch {
-        // 拼不上就退回原样：宁可这一轮按旧行为走，也别把系统提示词弄坏
-        return assembled
-      }
+    const service = ctx.get('systemPrompt')
+    if (typeof service?.section !== 'function') {
+      ctx.logger?.warn?.('[qqbot-suite] systemPrompt.section unavailable, cold-start prompt disabled')
+      return
+    }
+    service.section({
+      name: COLD_START_SECTION_NAME,
+      order: 91,
+      interpolate: false,
+      text: (context) => {
+        try {
+          if (!isColdStart(context?.agent, Date.now())) return ''
+          // 例外段本身也在设置页可改（「冷场 · 这一轮先看图」）：每次求值时套用覆盖。
+          const text = typeof suite?.copy === 'function' ? suite.copy(COLD_START_PROMPT) : COLD_START_PROMPT
+          suite.logDebug?.({ reason: 'cold-start-prompt', allow: true })
+          return text
+        } catch {
+          // 拼不上就这一轮不注入：宁可不追加，也别把系统提示词弄坏
+          return ''
+        }
+      },
     })
   } catch (error) {
     ctx.logger?.warn?.(`[qqbot-suite] cold-start prompt unavailable: ${error instanceof Error ? error.message : String(error)}`)
@@ -2884,7 +2898,7 @@ export function apply(ctx, config = {}) {
   installRoutes(ctx, suite)
   startMediaPruner(ctx, suite)
   watchMediaRefs(ctx, suite)
-  watchColdStartPrompt(ctx, suite)
+  installColdStartPrompt(ctx, suite)
   ctx.logger?.info?.(`[qqbot-suite] settings: ${suite.paths.settings}`)
   // 启动时把「这一轮到底带了什么配置」记一条：重载后配置没换是常见坑
   // （模块重跑了但服务实例还是旧的），有这条一眼能看出来。
@@ -2926,8 +2940,8 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   releaseMediaRefs,
   pinnedMediaNames,
   resetMediaRefs,
-  // 冷场那一轮的系统提示词例外（接线本身也测：没标记时原样返回）
-  watchColdStartPrompt,
+  // 冷场那一轮的系统提示词例外（接线本身也测：section 注册 + 没标记时返回空串）
+  installColdStartPrompt,
   // 宿主 LLM 调用：官方 BlockAssembler 收流 + createUserMessage 造消息
   collectStream,
   userMessageOf,

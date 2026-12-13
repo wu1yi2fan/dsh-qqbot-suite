@@ -662,10 +662,12 @@ export function chainBody(options = {}) {
  * 路径已经给了，`image-handoff from idle-recall` 有记录，它没读）。
  *
  * 为什么不直接改群提示词：那是用户自己写的、每轮由官方在同一处注入的静态段落
- * （`system-prompt/assemble`，order 90）。按句子去替换人家的原文，一旦对方改了措辞
- * 就静默失效；而且会把「正常聊天」也一起改掉——而这里要的只是**冷场那一轮**。
+ * （官方 0.5.6 起走 `systemPrompt.section()`，order 400/440/460）。按句子去替换
+ * 人家的原文，一旦对方改了措辞就静默失效；而且会把「正常聊天」也一起改掉——
+ * 而这里要的只是**冷场那一轮**。
  *
- * 所以挂 order 91 紧跟其后，只在这一轮追加一段：位置更靠后、范围更具体。
+ * 所以注册一段 order 91 的 section（排在官方那三段之前；例外段语义独立，先后无影响），
+ * 只在这一轮有内容：位置更靠后、范围更具体。
  * 只松开「看不看」，不松「解不解说」——看完照样不逐项描述图里有什么。
  */
 export const COLD_START_SECTION_NAME = 'qqbot:cold-start'
@@ -690,7 +692,7 @@ export function clearColdStart(agent) {
   coldStartAgents.delete(agent)
 }
 
-/** 当前这次 `system-prompt/assemble` 是不是冷场那一轮。 */
+/** 当前这次系统提示词组装是不是冷场那一轮。 */
 export function isColdStart(agent, now = Date.now()) {
   if (agent === null || typeof agent !== 'object') return false
   const at = coldStartAgents.get(agent)
@@ -702,27 +704,3 @@ export function isColdStart(agent, now = Date.now()) {
   return true
 }
 
-/**
- * 把例外段拼到这一轮的 system prompt 组装结果上。
- *
- * 纯函数形式是为了能被测试直接调（真实链路里由 index.js 的
- * `system-prompt/assemble` 监听器调用）。没打标记时**原样返回同一个对象**，
- * 普通回复的提示词一个字节都不动。
- *
- * @param {object} assembled `PromptPresentation`（有 sections 数组）
- * @param {object} agent `context.agent`
- * @param {number} [now] 便于测试时间
- * @param {Function} [copy] 提示词覆盖函数（`qqbotSuite.copy`）。不传就发内置原文——
- *   这一段同样在设置页「提示词改写」里，不接上的话就是「能看见、能填、但不生效」。
- */
-export function coldStartAssembly(assembled, agent, now = Date.now(), copy = null) {
-  if (!isColdStart(agent, now)) return assembled
-  const text = typeof copy === 'function' ? copy(COLD_START_PROMPT) : COLD_START_PROMPT
-  return {
-    ...assembled,
-    sections: [
-      ...(Array.isArray(assembled?.sections) ? assembled.sections : []),
-      { name: COLD_START_SECTION_NAME, order: 91, text },
-    ],
-  }
-}
