@@ -1,18 +1,26 @@
 /**
- * qqbot-suite/guard — 给「某个工作区里的 agent」上工具闸门。
+ * qqbot-suite/guard — QQ 会话的工具闸门 + 文件工具目录边界。
  *
- * 监听 `agent/created`：如果 agent 的 `session.header.cwd` 命中
- * 「机器人工作区 + 额外受管目录」，就对这个 agent 逐个
- * `agent.ctx.tools.restrict({ deny: [...] })`。
+ * 两件事：
+ *   1. 工具权限（群聊允许 / 普通私聊允许 / 私聊特权 / 全局禁用）：身份来自
+ *      `noteQqSession()` 记录的官方会话事实，在 `tools.guard()` pre-execute 每次现读配置判定；
+ *      `agent/created` 的 `tools.restrict()` 只是模型侧工具列表隐藏的 best effort。
+ *   2. 目录边界（2026-12-18 恢复本意）：QQ 会话（群聊、私聊、特权用户一视同仁）调用
+ *      带路径参数的工具时，目标路径必须落在「机器人工作区 + 额外受管目录」内；
+ *      `read_image` / `qqbot_describe_image` 额外允许读取 DSH 附件缓存与 qqbot 媒体缓存；
+ *      `qqbot_send_file` 例外：官方插件自己的白名单（media + 官方 cwd + sendFile.extraRoots）
+ *      与「机器人工作区 + 额外受管目录」取并集，满足其中一个即可。
+ *      工作区与 extras 都为空时 fail-closed（拒绝路径类工具），`qqbot_send_file` 仅在官方
+ *      也允许时放行。
  *
- * 三条已知边界：
+ * 已知边界：
  *   - restrict 只能约束全局工具，preset 里的 scope-local 工具管不到；
- *   - 已有会话 resume 时 cwd 不会变，换工作区后要 /new；
- *   - 这是「看不见 + 调不到」，不是内核沙箱。
+ *   - 这是应用层参数校验，不是内核沙箱；shell / 代码执行类工具无法按目录约束，直接拒绝。
  */
-import { realpathSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { managedWorkspaces, DEFAULT_GROUP_TOOLS } from './config.js'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { managedWorkspaces, dshHomeOf, DEFAULT_GROUP_TOOLS, DEFAULT_PRIVATE_TOOLS } from './config.js'
 // 可改写的提示词原文：与设置页共用同一份常量（设置页看到的原文就是这里用的句子）。
 import { PROMPT_TEXT as T } from './prompts.js'
 
@@ -45,6 +53,209 @@ const FALLBACK_GROUP_TOOLS = DEFAULT_GROUP_TOOLS
  */
 const GROUP_IMAGE_TOOL = 'read_image'
 const GROUP_DENY_REASON = T['guard.deny']
+const PATH_DENY_REASON = T['guard.path']
+
+// ── 文件工具目录边界 ──────────────────────────────────────────────────
+//
+// 语义：机器人工作区 + 额外受管目录 = QQ 会话 Agent 允许触及的全部目录。
+// 对每个带路径参数的工具，在 pre-execute 校验目标路径；越界就报错拒绝。
+// 读图工具额外允许读官方缓存（DSH 附件存储/缓存、qqbot 下载的媒体），否则群聊读图会断。
+// qqbot_send_file 例外：官方插件自己还有一层白名单（send-media.js:isPathAllowed，
+// media + 官方 cwd + sendFile.extraRoots），两者取并集，满足其中一个即可。
+
+const SEND_FILE_TOOL = 'qqbot_send_file'
+
+/** 单路径参数工具 → 参数名。 */
+const SINGLE_PATH_TOOLS = new Map([
+  ['read', 'file_path'],
+  ['write', 'file_path'],
+  ['edit', 'file_path'],
+  ['read_image', 'file_path'],
+  ['qqbot_send_file', 'file_path'],
+  ['str_replace_editor', 'path'],
+  ['glob', 'path'],
+  ['grep', 'path'],
+])
+/** 读图类工具：额外允许读缓存目录。 */
+const IMAGE_READ_TOOLS = new Set(['read_image', 'qqbot_describe_image'])
+/** 无法按参数约束目录的执行类工具：在 QQ 会话里一律拒绝。 */
+const UNCONFINABLE_TOOLS = new Set(['bash', 'pwsh', 'shell', 'exec', 'terminal', 'run_code', 'runCode'])
+const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm
+/** 官方 dsh-qqbot 的插件数据根（与它 shared/dirs.js 的 resolvePluginHome 一致）。 */
+function qqbotPluginHome() {
+  const raw = typeof process.env.QQBOT_DATA_DIR === 'string' ? process.env.QQBOT_DATA_DIR.trim() : ''
+  if (raw !== '' && isAbsolute(raw)) return resolve(raw)
+  return join(homedir(), '.dsh-qqbot')
+}
+/** 读图工具额外允许的官方缓存目录（只读，不作为写目标）。 */
+function imageCacheRootsOf() {
+  const home = dshHomeOf()
+  return [
+    join(home, 'attachments'),
+    join(home, 'cache', 'attachments'),
+    join(qqbotPluginHome(), 'media'),
+  ]
+}
+function expandHomePath(value) {
+  const text = value.trim()
+  if (text === '~') return homedir()
+  if (text.startsWith('~/') || text.startsWith('~\\')) return join(homedir(), text.slice(2))
+  return text
+}
+/** 官方 dsh-qqbot `resolveAgentCwd()` 的同口径实现。 */
+function officialAgentCwd(value) {
+  const configured = typeof value === 'string' ? value.trim() : ''
+  if (configured === '') return resolve(qqbotPluginHome(), 'workspace')
+  if (configured === '~') return homedir()
+  if (configured.startsWith('~/')) return resolve(homedir(), `./${configured.slice(2)}`)
+  return resolve(configured)
+}
+/** 官方 dsh-qqbot `resolveAllowedRoot()` 的同口径实现（sendFile.extraRoots）。 */
+function officialAllowedRoot(value) {
+  const configured = value.trim()
+  if (configured === '~') return homedir()
+  if (configured.startsWith('~/')) return resolve(homedir(), `./${configured.slice(2)}`)
+  return configured
+}
+/**
+ * 官方 `qqbot_send_file` 自己的白名单根（send-media.js:isPathAllowed）：
+ * media + 官方 cwd + `sendFile.extraRoots`。
+ *
+ * @returns `undefined` = 不知道官方配置（只按套件受管目录判）；
+ *          `null` = 官方关了路径限制（restrictPaths=false，任意路径都算官方允许）；
+ *          字符串数组 = 官方允许的根。
+ */
+function officialSendFileRoots(facts) {
+  if (facts === null || typeof facts !== 'object') return undefined
+  if (facts.restrictPaths === false) return null
+  const roots = [join(qqbotPluginHome(), 'media'), officialAgentCwd(facts.cwd)]
+  const extra = Array.isArray(facts.extraRoots) ? facts.extraRoots : []
+  for (const item of extra) {
+    if (typeof item !== 'string' || item.trim() === '') continue
+    roots.push(officialAllowedRoot(item))
+  }
+  return roots
+}
+/** 规范化比较键：Windows 不区分大小写。 */
+function pathKey(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+/**
+ * 把路径解析成真实路径：已存在就用 realpath；不存在的目标取最近已存在祖先的 realpath
+ * 再拼回后缀，防止经由符号链接祖先逃逸。
+ */
+export function canonicalPath(value, base) {
+  const abs = isAbsolute(value) ? resolve(value) : resolve(base, value)
+  try {
+    return realpathSync.native(abs)
+  } catch {
+    // 目标不存在（例如 write 新文件），从最近已存在祖先拼回
+  }
+  let cur = abs
+  const suffix = []
+  while (true) {
+    const parent = dirname(cur)
+    if (parent === cur) return abs
+    suffix.unshift(relative(parent, cur))
+    cur = parent
+    try {
+      return resolve(realpathSync.native(cur), ...suffix)
+    } catch {
+      // 继续向上找
+    }
+  }
+}
+/** target 是否在 root 内（包含 root 本身）；用 relative 防前缀碰撞。 */
+export function isWithinRoot(root, target) {
+  const rel = relative(pathKey(root), pathKey(target))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+/** roots 规范化后的列表（去重）。 */
+function canonicalRoots(list) {
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    if (typeof item !== 'string' || item.trim() === '') continue
+    const canonical = canonicalPath(expandHomePath(item), process.cwd())
+    const key = pathKey(canonical)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(canonical)
+  }
+  return out
+}
+/**
+ * 从一个工具调用里抽出所有受边界约束的目标路径。
+ * 返回 `{ kind: 'none' } | { kind: 'paths', paths } | { kind: 'unsupported' }`。
+ */
+export function toolTargetPaths(toolName, args) {
+  if (typeof toolName !== 'string' || toolName === '') return { kind: 'none' }
+  if (UNCONFINABLE_TOOLS.has(toolName)) return { kind: 'unsupported' }
+  const a = args !== null && typeof args === 'object' ? args : {}
+  if (toolName === 'apply_patch') {
+    const input = typeof a.input === 'string' ? a.input : ''
+    const paths = []
+    PATCH_HEADER.lastIndex = 0
+    let match
+    while ((match = PATCH_HEADER.exec(input)) !== null) {
+      const target = match[1].trim()
+      if (target !== '') paths.push(target)
+    }
+    if (paths.length === 0) return { kind: 'unsupported' }
+    return { kind: 'paths', paths }
+  }
+  if (toolName === 'qqbot_describe_image') {
+    const image = typeof a.image === 'string' ? a.image.trim() : ''
+    if (image === '') return { kind: 'unsupported' }
+    if (/^https?:\/\//i.test(image)) return { kind: 'none' }
+    return { kind: 'paths', paths: [image] }
+  }
+  const field = SINGLE_PATH_TOOLS.get(toolName)
+  if (field === undefined) return { kind: 'none' }
+  const value = typeof a[field] === 'string' ? a[field].trim() : ''
+  if (value === '') {
+    // glob/grep 的 path 可省略（默认会话工作区）；其余工具缺路径交给工具自己报参数错
+    return toolName === 'glob' || toolName === 'grep' ? { kind: 'none' } : { kind: 'unsupported' }
+  }
+  return { kind: 'paths', paths: [value] }
+}
+/**
+ * 校验一次工具调用的目录边界。
+ *
+ * @returns undefined（放行）或违规信息 `{ code, path }`：
+ *   - `no-root`：没有任何允许目录（fail-closed）；
+ *   - `unsupported`：无法按目录约束的工具或无法解析路径的调用；
+ *   - `outside`：目标路径越界。
+ */
+export function pathBoundaryViolation(info) {
+  const toolName = info?.toolName
+  const args = info?.arguments
+  const managedRoots = canonicalRoots(managedWorkspaces(info?.workspace ?? '', info?.extras ?? []))
+  const target = toolTargetPaths(toolName, args)
+  if (target.kind === 'none') return undefined
+  // qqbot_send_file：官方白名单与套件受管目录取并集，满足其中一个即可。
+  // 官方 restrictPaths=false 时它本就放行任意路径，套件这里也不再拦。
+  let roots = managedRoots
+  if (toolName === SEND_FILE_TOOL) {
+    const official = officialSendFileRoots(info?.officialSendFile)
+    if (official === null) return undefined
+    if (Array.isArray(official)) roots = canonicalRoots([...managedRoots, ...official])
+  }
+  if (roots.length === 0) return { code: 'no-root', path: '' }
+  if (target.kind === 'unsupported') return { code: 'unsupported', path: '' }
+  const allowed = IMAGE_READ_TOOLS.has(toolName)
+    ? canonicalRoots([...roots, ...(Array.isArray(info?.imageCacheRoots) ? info.imageCacheRoots : imageCacheRootsOf())])
+    : roots
+  const base = typeof info?.cwd === 'string' && info.cwd.trim() !== ''
+    ? info.cwd
+    : (roots[0] ?? process.cwd())
+  for (const raw of target.paths) {
+    if (raw.includes('\0')) return { code: 'outside', path: raw }
+    const resolved = canonicalPath(raw, base)
+    if (!allowed.some((root) => isWithinRoot(root, resolved))) return { code: 'outside', path: raw }
+  }
+  return undefined
+}
 
 /**
  * 模式 2 为了 `read_image` 挂了 `@deepseek-ai/dsh-tool-fs`，这个包同时带来 `read` / `write` / `edit`。
@@ -57,9 +268,15 @@ const QQ_FS_DENIED_TOOLS = new Set(['read', 'write', 'edit'])
 const QQ_FS_DENY_REASON = T['guard.deny.fs']
 /** 所有 QQ 会话（群 + 私聊）的 agent。 */
 const QQ_AGENTS_KEY = Symbol.for('dsh.qqbotSuiteQqAgents')
+/** agent → 官方 dsh-qqbot 在 getOrCreate 时给出的可信会话身份（scope / senderId / peerId）。 */
+const SESSION_IDENTITY_KEY = Symbol.for('dsh.qqbotSuiteSessionIdentity')
 
 function qqAgents() {
   return (globalThis[QQ_AGENTS_KEY] ??= new WeakSet())
+}
+
+function sessionIdentities() {
+  return (globalThis[SESSION_IDENTITY_KEY] ??= new WeakMap())
 }
 
 /** 把一个 agent 标成 QQ 会话（cwd 命中机器人工作区）。 */
@@ -69,7 +286,96 @@ export function markQqAgent(agent) {
   return true
 }
 
-/** 文件读写工具对 QQ 会话一律拒绝；其余工具交给群聊白名单判断。 */
+/**
+ * 记录一个 QQ 会话的可信身份。
+ *
+ * 唯一来源是官方 dsh-qqbot 的 SessionManager.getOrCreate(scope, peerId, senderId, ...)：
+ * scope / senderId 都由聊天平台入站消息给出（由 gate.js 的 getOrCreate 捕获钩子转交），
+ * 不能用模型生成的文本或昵称代替。群聊只关心「是群」，私聊特权判定还要求 userId 非空。
+ *
+ * @param agent - 官方会话记录里的 agent。
+ * @param info - `{ scope, peerId, senderId }`，来自 getOrCreate 的实参与返回记录。
+ */
+export function noteQqSession(agent, info) {
+  if (agent === null || typeof agent !== 'object') return false
+  const scope = info?.scope
+  const kind = scope === 'group' ? 'group' : (scope === 'c2c' || scope === 'private' ? 'private' : 'unknown')
+  const userId = typeof info?.senderId === 'string' ? info.senderId.trim() : ''
+  const peerId = typeof info?.peerId === 'string' ? info.peerId.trim() : ''
+  sessionIdentities().set(agent, { kind, userId, peerId })
+  // 能走到 getOrCreate 的就一定是官方 QQ 机器人建的会话，即使 cwd 还没匹配上受管目录。
+  qqAgents().add(agent)
+  return true
+}
+
+/**
+ * 纯权限判定：返回拒绝代码，或 undefined（放行）。
+ *
+ * 顺序严格固定：
+ *   1. 工具名无效 → 拒绝；
+ *   2. 全局禁用名单命中 → 拒绝（优先级最高，私聊特权用户也不例外）；
+ *   3. 会话类型无法识别 → 拒绝；
+ *   4. 拿不到可信用户 ID → 拒绝；
+ *   5. 群聊：只允许群聊允许清单内的工具；
+ *   6. 私聊：特权用户允许所有未被全局禁用的工具；其余用户只允许普通私聊允许清单内的工具。
+ *
+ * 名单只做精确匹配（区分大小写、不转换别名、不匹配候选列表）；空数组就是谁都不放。
+ *
+ * @param info - `{ toolName, kind, userId, guard }`；guard 是配置里的 `config.guard`。
+ */
+export function permissionDenial(info) {
+  const toolName = info?.toolName
+  if (typeof toolName !== 'string' || toolName === '' || toolName.trim() !== toolName) return 'invalid-tool'
+  const guard = info?.guard !== null && typeof info?.guard === 'object' ? info.guard : {}
+  const deny = Array.isArray(guard.deny) ? guard.deny : []
+  if (deny.includes(toolName)) return 'global-deny'
+  const kind = info?.kind
+  if (kind !== 'group' && kind !== 'private') return 'unknown-session'
+  const userId = info?.userId
+  if (typeof userId !== 'string' || userId.trim() === '' || userId.trim() !== userId) return 'missing-user-id'
+  if (kind === 'group') {
+    const allow = Array.isArray(guard.allow) ? guard.allow : DEFAULT_GROUP_TOOLS
+    return allow.includes(toolName) ? undefined : 'group-deny'
+  }
+  const privileged = Array.isArray(guard.privilegedUsers) ? guard.privilegedUsers : []
+  if (privileged.includes(userId)) return undefined
+  const privateAllow = Array.isArray(guard.privateAllow) ? guard.privateAllow : DEFAULT_PRIVATE_TOOLS
+  return privateAllow.includes(toolName) ? undefined : 'private-deny'
+}
+
+/**
+ * 是否是本插件管辖的 QQ 会话（有官方会话身份，或被群正文/旧逻辑标过）。
+ * GUI 会话不在内，目录边界与工具权限都不介入。
+ */
+function isQqAgent(agent) {
+  if (agent === null || typeof agent !== 'object') return false
+  return sessionIdentities().has(agent) || qqAgents().has(agent) || groupAgents().has(agent)
+}
+
+/**
+ * 对某个 agent 的工具调用做权限判定，返回拒绝代码或 undefined。
+ *
+ * 非 QQ 会话（不在 qqAgents / 没有会话身份）返回 undefined，不干扰 GUI 会话。
+ * QQ 会话没有可信身份记录 → 按「无法识别会话类型 / 身份缺失」拒绝。
+ */
+export function agentToolDenial(agent, toolName, guard) {
+  if (agent === null || typeof agent !== 'object') return undefined
+  const identities = sessionIdentities()
+  if (!qqAgents().has(agent) && !identities.has(agent)) return undefined
+  const identity = identities.get(agent)
+  return permissionDenial({
+    toolName,
+    kind: identity?.kind,
+    userId: identity?.userId,
+    guard,
+  })
+}
+
+/**
+ * 旧版固定拦截（read/write/edit）的兼容导出。
+ * 新权限模型不再单独硬编码这三个工具：它们和其他工具一样按全局禁用 / 群聊允许 /
+ * 私聊特权与允许清单判定（实际执行不再调用本函数）。
+ */
 export function qqFsDenyReason(agent, toolName) {
   if (agent === null || typeof agent !== 'object') return undefined
   if (!qqAgents().has(agent)) return undefined
@@ -162,20 +468,6 @@ function logImageRead(suite, exec) {
   }
 }
 
-function canonical(path) {
-  try {
-    return realpathSync.native(path)
-  } catch {
-    return resolve(path)
-  }
-}
-
-function samePath(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false
-  if (a === '' || b === '') return false
-  return canonical(a).toLowerCase() === canonical(b).toLowerCase()
-}
-
 /** 插件入口。 */
 export function apply(ctx) {
   const suite = ctx.qqbotSuite ?? ctx.get('qqbotSuite')
@@ -207,15 +499,22 @@ export function apply(ctx) {
     const imageMode = typeof config.image?.mode === 'string' ? config.image.mode : 'placeholder'
     // 没配过（undefined）才退回默认清单；配了空数组就是真的一个都不放。
     const allow = Array.isArray(config.guard?.allow) ? config.guard.allow : FALLBACK_GROUP_TOOLS
+    const privilegedUsers = Array.isArray(config.guard?.privilegedUsers) ? config.guard.privilegedUsers : []
+    const privateAllow = Array.isArray(config.guard?.privateAllow)
+      ? config.guard.privateAllow
+      : DEFAULT_PRIVATE_TOOLS
     return {
       workspace,
       botWorkspace: workspace,
       extras,
       deny,
       allow,
+      privilegedUsers,
+      privateAllow,
       managed: managedWorkspaces(workspace, extras),
       imageMode,
       groupTools: [...groupAllowedTools(allow)],
+      privateTools: [...groupAllowedTools(privateAllow)],
     }
   }
 
@@ -248,23 +547,50 @@ export function apply(ctx) {
     const tools = ctx.tools ?? ctx.get('tools')
     if (tools !== undefined && typeof tools.guard === 'function') {
       ctx.effect(() => tools.guard((exec) => {
-        // 先挡文件读写：tool-fs 是 scope-local，restrict 管不到（群和私聊都要挡）。
-        const fsDenied = qqFsDenyReason(exec?.agent, exec?.name)
-        if (fsDenied !== undefined) return fsDenied
-        // 群聊白名单每次调用都读当前配置：设置页改清单后立刻生效，不用重建会话。
-        // 自动条目（read_image 等）由保存流程写进 allow，这里不做模式判断——
-        // 切图片模式要等下一次保存才进清单，这是「清单即真相」的代价，页面文案已说明。
+        // 所有 QQ 会话（群 + 私聊）的工具权限都在 pre-execute 层判定：
+        // 全局禁用 → 群聊允许清单 / 私聊特权或允许清单，每次调用现读配置。
+        // 不能只靠 tools.restrict()（它只管全局继承工具，preset 作用域工具会被静默漏掉），
+        // 也不能只靠模型没看到工具——这里才是所有调用都必须过的真正闸口。
         const now = suite.current()
-        // undefined 交给 groupDenyReason 退默认；空数组是「真的什么都不放」。
-        const allow = Array.isArray(now?.guard?.allow) ? now.guard.allow : undefined
-        const reason = groupDenyReason(exec?.agent, exec?.name, allow)
+        const code = agentToolDenial(exec?.agent, exec?.name, now?.guard)
+        let reason = code === undefined ? undefined : GROUP_DENY_REASON
+        let pathViolation
+        if (reason === undefined && isQqAgent(exec?.agent)) {
+          // 目录边界：所有 QQ 会话一视同仁（群聊 / 普通私聊 / 私聊特权用户）。
+          const workspace = typeof suite.effectiveWorkspace === 'function'
+            ? suite.effectiveWorkspace()
+            : (typeof suite.botWorkspace === 'function' ? suite.botWorkspace() : '')
+          pathViolation = pathBoundaryViolation({
+            toolName: exec?.name,
+            arguments: exec?.arguments,
+            workspace,
+            extras: now?.guard?.extras ?? [],
+            cwd: exec?.agent?.session?.header?.cwd,
+            officialSendFile: typeof suite.officialSendFile === 'function' ? suite.officialSendFile() : undefined,
+          })
+          if (pathViolation !== undefined) reason = PATH_DENY_REASON
+        }
         // 拒绝语也走设置页的提示词覆盖（复用 qqbotSuite.copy，不另开配置通道）。
         const denied = reason === undefined
           ? undefined
           : (typeof suite.copy === 'function' ? suite.copy(reason) : reason)
+        if (pathViolation !== undefined) {
+          try {
+            suite.logDebug?.({
+              reason: 'path-boundary',
+              tool: typeof exec?.name === 'string' ? exec.name : '',
+              code: pathViolation.code,
+              path: pathViolation.path,
+            })
+          } catch {
+            // 日志失败不影响拒绝
+          }
+        }
         // 只记群聊 agent 的读图调用：这个 guard 是全局的，GUI/私聊会话也会过，
         // 不筛就把「我在编辑器里看了张图」也记进机器人的日志了。
-        if (denied === undefined && exec?.name === GROUP_IMAGE_TOOL && groupAgents().has(exec?.agent)) {
+        const identity = sessionIdentities().get(exec?.agent)
+        const inGroup = identity?.kind === 'group' || groupAgents().has(exec?.agent)
+        if (denied === undefined && exec?.name === GROUP_IMAGE_TOOL && inGroup) {
           logImageRead(suite, exec)
         }
         return denied
@@ -303,15 +629,9 @@ export function apply(ctx) {
     const now = snapshot()
     const cwd = agent?.session?.header?.cwd
 
-    // 先认「这是 QQ 会话」：群和私聊的 cwd 都是机器人工作区。
-    // 标记要在下面那些 early return 之前做——文件读写拦截不依赖 deny 配置。
-    try {
-      if (typeof cwd === 'string' && now.managed.some((workspace) => samePath(cwd, workspace))) {
-        markQqAgent(agent)
-      }
-    } catch {
-      // 路径不能解析就跳过：群聊白名单那条路仍然有效
-    }
+    // 不再按 cwd 命中受管目录就 markQqAgent：那会把同目录的 GUI 会话误标成 QQ 会话
+    // 又拿不到会话身份，导致它的所有工具调用被判 unknown-session 拒绝。
+    // QQ 会话身份只认 gate.js 从官方 getOrCreate 捕获的 noteQqSession()。
 
     try {
       await attachToWorkspace(agent, cwd)
@@ -320,9 +640,10 @@ export function apply(ctx) {
       log('warn', `[qqbot-suite] workspace attach skipped: ${error instanceof Error ? error.message : String(error)}`)
     }
 
-    if (now.deny.length === 0 || now.managed.length === 0) return
+    if (now.deny.length === 0) return
     try {
-      if (!now.managed.some((workspace) => samePath(cwd, workspace))) return
+      // 模型侧工具列表隐藏只是 best effort；真正的闸口在 tools.guard pre-execute。
+      if (!isQqAgent(agent)) return
       const tools = agent?.ctx?.tools
       if (tools === undefined || typeof tools.restrict !== 'function') {
         log('warn', `[qqbot-suite] agent ${agent?.id ?? '?'}: agent.ctx.tools unavailable, skip`)
@@ -371,12 +692,17 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   isGroupBody,
   markGroupAgent,
   markQqAgent,
+  noteQqSession,
+  permissionDenial,
+  agentToolDenial,
   groupDenyReason,
   qqFsDenyReason,
   groupAllowedTools,
   groupAgents: () => groupAgents(),
   qqAgents: () => qqAgents(),
+  sessionIdentities: () => sessionIdentities(),
   DEFAULT_GROUP_TOOLS,
+  DEFAULT_PRIVATE_TOOLS,
   GROUP_IMAGE_TOOL,
   GROUP_DENY_REASON,
   QQ_FS_DENIED_TOOLS,

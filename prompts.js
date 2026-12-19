@@ -241,8 +241,9 @@ export const PROMPT_ITEMS = [
   { id: 'recall.hint', label: '图片召回 - 把更早的图拼进正文时：要看哪张再读', group: 'image' },
 
   // ── 工具权限 ────────────────────────────────────────────────
-  { id: 'guard.deny', label: '工具权限 - 群里调用白名单之外的工具：拒绝语', group: 'guard' },
+  { id: 'guard.deny', label: '工具权限 - 调用了当前会话不允许的工具：拒绝语', group: 'guard' },
   { id: 'guard.deny.fs', label: '工具权限 - 群聊和私聊里读写文件：拒绝语', group: 'guard' },
+  { id: 'guard.path', label: '工具权限 - 访问了允许目录以外的路径：拒绝语', group: 'guard' },
 ]
 
 /**
@@ -315,8 +316,9 @@ export const PROMPT_TEXT = {
   'recall.hint': '[这些是群里更早发的图片，不是你刚收到的。需要看哪张就用能读图的工具读，不要每张都读。]',
 
   // ── 工具权限 ────────────────────────────────────────────────
-  'guard.deny': '群里只能聊天，这个动作不做（包括打开别人给的链接）。',
+  'guard.deny': '这个工具在当前会话里不允许使用。',
   'guard.deny.fs': '这里只聊天，不读写文件。',
+  'guard.path': '这个路径不在允许的目录范围内，不能访问。',
 }
 
 /**

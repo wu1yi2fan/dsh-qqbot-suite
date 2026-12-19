@@ -3,7 +3,7 @@
  *
  * 一页管三件事：
  *   - 群聊唤醒：关键词模式 / 语义判断 / 全部放行，外加自定义唤醒词；
- *   - 工作区与工具防护：机器人 cwd、额外受管目录、禁用的全局工具；
+ *   - 工作区与工具权限：机器人 cwd、额外受管目录、全局禁用 / 群聊允许 / 私聊特权与允许；
  *   - 运行状态：自动识别的机器人名字、语义模型、最近一次判断。
  *
  * 视觉跟 Harness 自己的设置页对齐（2026-11）：
@@ -113,11 +113,11 @@ window.__ModuleLoader__.load({
 .qs-row-stack { flex-direction: column; align-items: stretch; gap: 10px; }
 .qs-row-stack .qs-rowtext { padding-right: 0; }
 .qs-title { color: var(--dsw-alias-label-primary, #0f1115); font-size: 14px; font-weight: 400; line-height: 22px; }
-.qs-desc { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; font-weight: 400; line-height: 18px; }
+.qs-desc { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; font-weight: 400; line-height: 18px; white-space: pre-line; }
 .qs-ctrl { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .qs-note { margin: 0; color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
 /* 「立即回复」失败原因：和 qs-field-err 同色，但要能换行（原因经常是一整句）。 */
-.qs-note-err { margin: 0; color: var(--dsw-alias-state-error-primary, #b42318); font-size: 12px; line-height: 18px; }
+.qs-note-err { margin: 0; color: var(--dsw-alias-state-error-primary, #b42318); font-size: 12px; line-height: 18px; white-space: pre-line; }
 /* 保存条吸底：页签切来切去，保存按钮必须一直在手边。 */
 .qs-foot {
   position: sticky; bottom: 0; z-index: 2;
@@ -169,7 +169,7 @@ window.__ModuleLoader__.load({
 .qs-numfield { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .qs-field-err {
   color: var(--dsw-alias-state-error-primary, #b42318);
-  font-size: 12px; line-height: 16px; white-space: nowrap;
+  font-size: 12px; line-height: 16px; white-space: pre-line;
 }
 /* 单位后缀（秒 / 分钟 / 条 / token）：始终跟数字同一行。
    「分钟」两个汉字在 flex 里是可断行的（min-content 只有一个字宽），空间一紧就折成两行。 */
@@ -238,13 +238,62 @@ window.__ModuleLoader__.load({
 }
 .qs-textarea-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 
+/* 标签输入框：框内展示已添加标签，输入文字可搜索候选列表，回车添加任意名称。 */
+.qs-tagbox {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  min-height: 36px; padding: 4px 8px; box-sizing: border-box;
+  border: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.15));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-bg-base, transparent);
+}
+.qs-tagbox:focus-within {
+  border-color: transparent;
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d6bfe));
+  outline-offset: -2px;
+}
+.qs-tag {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%;
+  padding: 2px 4px 2px 10px; border-radius: var(--dsw-radius-sm, 6px);
+  font-size: 12px; line-height: 20px;
+}
+.qs-tag-text { min-width: 0; overflow-wrap: anywhere; }
+.qs-tag-danger { color: var(--dsw-alias-state-error-primary, #b42318); background: rgba(180,35,24,.10); }
+.qs-tag-info { color: var(--dsw-alias-state-business-primary, #4d6bfe); background: rgba(77,107,254,.10); }
+.qs-tag-neutral { color: var(--dsw-alias-label-secondary, #61666b); background: var(--dsw-alias-bg-module-platform, #f5f6f7); }
+.qs-tag-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0; border: none; background: none;
+  color: inherit; opacity: .6; font: inherit; font-size: 14px; line-height: 1; cursor: pointer;
+}
+.qs-tag-x:hover, .qs-tag-x:focus-visible { opacity: 1; }
+.qs-tag-input {
+  flex: 1; min-width: 140px; height: 28px; padding: 0 2px; border: none; outline: none;
+  background: none; color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit; font-size: 13px; line-height: 22px;
+}
+.qs-tag-input::placeholder { color: var(--dsw-alias-label-caption, #9aa0a6); }
+.qs-tag-menu {
+  position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; right: 0;
+  display: flex; flex-direction: column; max-height: 220px; overflow-y: auto; padding: 4px;
+  border: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.15));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  box-shadow: 0 8px 24px rgba(0,0,0,.12);
+}
+.qs-tag-opt {
+  display: block; width: 100%; padding: 6px 8px; border: none; border-radius: var(--dsw-radius-sm, 6px);
+  background: none; color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer;
+}
+.qs-tag-opt:hover, .qs-tag-opt:focus-visible { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); outline: none; }
+
 .qs-status {
   display: grid; grid-template-columns: 108px minmax(0, 1fr); gap: 6px 16px;
   align-items: start; padding: 10px 0;
 }
 @media (max-width: 640px) { .qs-status { grid-template-columns: 1fr; gap: 2px 0; } }
 .qs-status-key { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; padding-top: 1px; }
-.qs-status-val { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; }
+.qs-status-val { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; white-space: pre-line; }
 .qs-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--dsw-alias-label-secondary, #61666b); }
 
 .qs-msg { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #81858c); }
@@ -253,7 +302,7 @@ window.__ModuleLoader__.load({
 .qs-msg-warn { color: var(--dsw-alias-state-warn-primary, #9a6700); }
 .qs-warn {
   margin: 0; padding: 9px 11px; border-radius: var(--dsw-radius-md, 8px);
-  font-size: 12px; line-height: 18px;
+  font-size: 12px; line-height: 18px; white-space: pre-line;
   color: var(--dsw-alias-state-warn-primary, #8a5a00);
   background: var(--dsw-alias-bg-module-platform, rgba(154,103,0,.08));
 }
@@ -513,6 +562,45 @@ window.__ModuleLoader__.load({
       { value: 'text', label: '纯文本格式（兼容TIM以及经典版QQ）' },
       { value: 'markdown', label: 'Markdown格式（支持多种样式）' },
     ]
+
+    /**
+     * 宿主工具候选列表（人工整理，仅供设置页搜索选择与悬停说明）。
+     *
+     * 只影响配置体验：不在列表里的工具名也可以手动输入并保存，
+     * 后端权限判定也不读这份列表，只按实际调用时的工具标识做精确匹配。
+     * 来源：dev-docs/docs/archive/HANDOFF-2026-12-17-tools-A-D.md（宿主 0.3.0-rc.2）。
+     */
+    const TOOL_CANDIDATES = [
+      'web_search',
+      'web_fetch',
+      'read',
+      'write',
+      'edit',
+      'apply_patch',
+      'read_image',
+      'skill',
+      'qqbot_bot_profile',
+      'qqbot_send_file',
+      'qqbot_describe_image',
+    ]
+    // 每个候选工具的简短说明：只用于标签和候选列表悬停时的 tooltip。
+    const TOOL_DESCRIPTIONS = {
+      web_search: '联网搜索当前信息，返回摘要和来源 URL',
+      web_fetch: '抓取指定 HTTP(S) URL 并解码为文本',
+      read: '读取 UTF-8 文本文件，返回带行号的内容',
+      write: '创建或整体覆盖写入一个 UTF-8 文本文件',
+      edit: '对已有文件做字面量精确替换',
+      apply_patch: '用补丁创建、更新、删除或移动 UTF-8 文件，跨文件或多段改动优先用',
+      read_image: '读取本地图片并直接返回图像（大图会自动缩小）',
+      skill: '加载某个 skill 的完整说明',
+      qqbot_bot_profile: '查询机器人自己的账号资料：显示名、bot id、头像 URL',
+      qqbot_send_file: '把本地文件（图片、视频、语音、普通文件）发给当前 QQ 用户或群',
+      qqbot_describe_image: '让视觉模型查看图片并按要求返回文字（OCR、读图表、翻译图片文字等）',
+    }
+    /** 工具名悬停说明：候选列表内用上面的简短描述，手动添加的未知工具给通用说明。 */
+    function toolTipOf(name) {
+      return TOOL_DESCRIPTIONS[name] ?? `手动添加的工具：${name}（不在内置候选列表，按实际调用标识精确匹配）`
+    }
 
     const EFFORTS = [
       { value: 'off', label: '关闭思考（推荐）' },
@@ -904,6 +992,99 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** 标签列表追加：清理首尾空白、忽略空值、精确去重（不做大小写或别名转换）。 */
+    function addTag(values, raw) {
+      const text = String(raw ?? '').trim()
+      if (text === '') return values
+      if (values.includes(text)) return values
+      return [...values, text]
+    }
+
+    /**
+     * 标签输入 + 候选搜索框。
+     * - 已添加项显示为可删除标签；
+     * - 输入文字过滤候选列表（candidates 为空时不显示下拉，如 User ID 名单）；
+     * - 按 Enter 添加当前输入文本，即使不在候选列表里也照样添加。
+     */
+    function TagInput(props) {
+      const [query, setQuery] = react.useState('')
+      const [open, setOpen] = react.useState(false)
+      const values = Array.isArray(props.values) ? props.values : []
+      const candidates = Array.isArray(props.candidates) ? props.candidates : []
+      const trimmed = query.trim()
+      const needle = trimmed.toLowerCase()
+      const matches = candidates.filter((name) => !values.includes(name)
+        && (needle === '' || name.toLowerCase().includes(needle)))
+      const commit = (raw) => {
+        const next = addTag(values, raw)
+        if (next !== values) props.onChange(next)
+      }
+      return h('div', { className: 'qs-tagbox' },
+        ...values.map((name) => h('span', { key: name, className: `qs-tag ${props.tagClass ?? 'qs-tag-neutral'}` },
+          h('span', {
+            className: 'qs-tag-text',
+            title: typeof props.tipOf === 'function' ? props.tipOf(name) : undefined,
+          }, name),
+          h('button', {
+            type: 'button',
+            className: 'qs-tag-x',
+            'aria-label': `删除 ${name}`,
+            title: '删除',
+            onClick: () => props.onChange(values.filter((item) => item !== name)),
+          }, '×')
+        )),
+        h('input', {
+          id: props.id,
+          type: 'text',
+          className: 'qs-tag-input',
+          value: query,
+          placeholder: props.placeholder,
+          spellCheck: false,
+          autoComplete: 'off',
+          'aria-label': props.ariaLabel,
+          onFocus: () => setOpen(true),
+          onBlur: () => setOpen(false),
+          onChange: (event) => {
+            setQuery(event.target.value)
+            setOpen(true)
+          },
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              if (trimmed === '') return
+              commit(trimmed)
+              setQuery('')
+              return
+            }
+            if (event.key === 'Escape') {
+              setOpen(false)
+              return
+            }
+            if (event.key === 'Backspace' && query === '' && values.length > 0) {
+              props.onChange(values.slice(0, -1))
+            }
+          },
+        }),
+        open && matches.length > 0
+          ? h('div', { className: 'qs-tag-menu', role: 'listbox', 'aria-label': `${props.ariaLabel} 候选列表` },
+            ...matches.map((name) => h('button', {
+              key: name,
+              type: 'button',
+              className: 'qs-tag-opt',
+              role: 'option',
+              title: typeof props.tipOf === 'function' ? props.tipOf(name) : undefined,
+              // 阻止失焦，保证点击选项时 input 不会先 blur 把下拉关掉。
+              onMouseDown: (event) => event.preventDefault(),
+              onClick: () => {
+                commit(name)
+                setQuery('')
+              },
+            }, name))
+          )
+          : null
+      )
+    }
+
     function NumberField(props) {
       // 越界就地提示，不等到保存：输入框描边变红 + 下方一行「超出 min–max」。
       // 留空或非数字不在这里判（保存时按默认值兜底），只提示真的越界的值。
@@ -1055,9 +1236,11 @@ window.__ModuleLoader__.load({
       const [watchSeconds, setWatchSeconds] = react.useState('15')
       const [watchMessage, setWatchMessage] = react.useState('')
       const [extras, setExtras] = react.useState('')
-      const [deny, setDeny] = react.useState('')
-      // 群聊放行清单（白名单）：跟上面的黑名单成对，群里不在清单里的工具一律拒。
-      const [allow, setAllow] = react.useState('')
+      // 工具权限：全局禁用 / 群聊允许 / 私聊特权用户 / 普通私聊允许，四项都是标签数组。
+      const [deny, setDeny] = react.useState([])
+      const [allow, setAllow] = react.useState([])
+      const [privilegedUsers, setPrivilegedUsers] = react.useState([])
+      const [privateAllow, setPrivateAllow] = react.useState([])
       // Prompt 设置（默认折叠）：覆盖表 + 可选句子目录都由 /state 下发。
       const [promptCatalog, setPromptCatalog] = react.useState([])
       // 下拉里的分组顺序与标题；条目自带 group 字段，两边都缺时退回平铺。
@@ -1161,8 +1344,10 @@ window.__ModuleLoader__.load({
         setWatchSeconds(String(Math.round((next.timeout?.ms ?? 15000) / 1000)))
         setWatchMessage(typeof next.timeout?.message === 'string' ? next.timeout.message : '')
         setExtras((next.guard?.extras ?? []).join('\n'))
-        setDeny((next.guard?.deny ?? []).join('\n'))
-        setAllow((next.guard?.allow ?? []).join('\n'))
+        setDeny(Array.isArray(next.guard?.deny) ? [...next.guard.deny] : [])
+        setAllow(Array.isArray(next.guard?.allow) ? [...next.guard.allow] : [])
+        setPrivilegedUsers(Array.isArray(next.guard?.privilegedUsers) ? [...next.guard.privilegedUsers] : [])
+        setPrivateAllow(Array.isArray(next.guard?.privateAllow) ? [...next.guard.privateAllow] : [])
         // 群健康是缓存值，保存/刷新后跟着重绘。
         setHealth(next.health ?? null)
         setPromptCatalog(Array.isArray(next.promptCatalog) ? next.promptCatalog : [])
@@ -1519,8 +1704,10 @@ window.__ModuleLoader__.load({
               },
               guard: {
                 extras: toList(extras),
-                deny: toList(deny),
-                allow: toList(allow),
+                deny: [...deny],
+                allow: [...allow],
+                privilegedUsers: [...privilegedUsers],
+                privateAllow: [...privateAllow],
               },
               promptOverrides,
               media: {
@@ -2155,7 +2342,7 @@ window.__ModuleLoader__.load({
             value: watchMessage,
             spellCheck: false,
             ariaLabel: '超时提示文案',
-            placeholder: '⏱ 这条想太久了（超过 {seconds} 秒），先中断。拆小一点再问我一次？',
+            placeholder: '默认为：⏱ 这条想太久了（超过 {seconds} 秒），先中断。拆小一点再问我一次？',
             onChange: setWatchMessage,
           }),
         }),
@@ -2597,7 +2784,7 @@ window.__ModuleLoader__.load({
             value: modelText,
             spellCheck: false,
             ariaLabel: '模型标识',
-            placeholder: 'deepseek-account/deepseek-flash',
+            placeholder: '如：deepseek-account/deepseek-flash',
             onChange: setModelText,
           }),
         }) : null,
@@ -3008,76 +3195,129 @@ window.__ModuleLoader__.load({
         }),
         h(Row, {
           stacked: true,
-          title: '额外受管目录',
-          star: true,
-          desc: '管理Agent还能操作哪些目录。\n注意，包括所有行为！官方插件中的「额外允许发送的目录」只是允许Agent发送文件。\n每行一个；机器人工作区本身会自动算进去，不用重复填。同样要 /new 后新会话才认。',
+          title: '允许访问目录',
+          desc: '除会话工作区和媒体缓存外，允许Agent访问的目录。不在列表内的目录插件会阻止Agent访问。\nAgent发送文件时，只要文件在列表内或在官方插件的「额外允许发送的目录」列表内即可。',
           children: h('textarea', {
             id: 'qs-extras',
             className: 'qs-textarea',
             value: extras,
             spellCheck: false,
-            placeholder: state.guard?.defaultWorkspace ?? '',
+            placeholder: state.guard?.defaultWorkspace ? `如：${state.guard.defaultWorkspace}` : '',
             onChange: (event) => setExtras(event.target.value),
           }),
         }),
+        // ── 工具权限：沿用页面统一的「分组标题 + 设置行」版式 ──
+        h(GroupTitle, { title: '工具权限' }),
         h(Row, {
           stacked: true,
-          title: '禁用的全局工具',
-          star: true,
-          desc: '每行一个。只能在会话创建时挂上，改完要 /new 对新会话才生效；preset 里的 web_search / web_fetch 管不到。',
-          children: h('textarea', {
-            id: 'qs-deny',
-            className: 'qs-textarea qs-textarea-mono',
-            value: deny,
-            spellCheck: false,
-            placeholder: 'qqbot_send_file\nworking_directory',
-            onChange: (event) => setDeny(event.target.value),
-          }),
-        }),
-        // 上一次「建会话」时 deny 的实际结果：restrict 对不认识的名字会抛错，
-        // 以前只进服务端日志，页面上看起来像「已生效」。
-        denyResult === null ? null : h('p', {
-          className: denyFailed.length > 0 ? 'qs-field-err' : 'qs-note',
-          style: { padding: '6px 0 0' },
-        },
-          `上次新建会话（${fmtAt(denyResult.at)}）：已生效 ${denyApplied.length} 个`,
-          denyApplied.length > 0 ? `（${denyApplied.join('、')}）` : '',
-          denyFailed.length === 0
-            ? '。'
-            : `；未生效 ${denyFailed.length} 个：${denyFailed.map((item) => `${item.tool}（${item.message}）`).join('；')}`,
-        ),
-        // 群聊是白名单：不在清单里的工具一律拒绝。和上面的黑名单成对，
-        // 一个管「全局都别用」，一个管「群里只能用这些」。
-        h(Row, {
-          stacked: true,
-          title: '群聊允许使用的工具',
-          desc: [
-            '每行一个，白名单——不在清单里的工具在群里一律拒绝（空 = 群里什么工具都不给）。',
-            '跟状态联动的条目由保存自动维护、直接写进清单：图片模式为 agent 时写入 read_image 和 qqbot_describe_image，',
-            '机器人资料组件启用时写入 qqbot_bot_profile；切走后自动移除，自己填的条目永远保留。',
-            '想删自动条目先切走对应状态再保存。这次保存后立即生效，不用 /new；只影响群聊，私聊不受影响。',
-          ].join(''),
+          title: '全局禁用工具',
+          desc: '所有会话、所有用户均禁止调用这些工具，优先级最高（私聊特权用户也不例外）。'
+            + '可从候选列表搜索选择，或手动输入宿主工具名后按回车添加；不在候选列表里的工具名同样可以保存。',
           children: [
-            h('textarea', {
-              id: 'qs-allow',
-              key: 'allow',
-              className: 'qs-textarea qs-textarea-mono',
-              value: allow,
-              spellCheck: false,
-              placeholder: 'web_search',
-              onChange: (event) => setAllow(event.target.value),
+            h(TagInput, {
+              id: 'qs-deny-tools',
+              key: 'input',
+              values: deny,
+              onChange: setDeny,
+              candidates: TOOL_CANDIDATES,
+              placeholder: '输入工具名回车添加，如 qqbot_send_file...',
+              ariaLabel: '全局禁用工具',
+              tagClass: 'qs-tag-danger',
+              tipOf: toolTipOf,
             }),
-            h('span', {
-              key: 'effective',
-              className: 'qs-desc',
-              style: { display: 'block', marginTop: '4px' },
-            }, `当前实际生效：${(Array.isArray(guard.groupTools) ? guard.groupTools : []).join('、') || '（空，群里什么工具都不给）'}`),
+            // 模型工具列表过滤是 best-effort（restrict 只管全局工具），执行前拦截才是权威。
+            denyResult === null ? null : h('p', {
+              className: 'qs-note',
+              key: 'deny-result',
+            },
+              `上次新建会话（${fmtAt(denyResult.at)}）的模型工具列表过滤：已应用 ${denyApplied.length} 个`,
+              denyApplied.length > 0 ? `（${denyApplied.join('、')}）` : '',
+              denyFailed.length === 0
+                ? '。'
+                : `；${denyFailed.length} 个未从模型列表隐藏（执行前拦截仍会生效）：${denyFailed.map((item) => item.tool).join('、')}`,
+            ),
           ],
         }),
-        // 星号说明跟着三行一起走：以前它在组尾、而三行在页面中段，用户要滚很远才对得上。
+        h(Row, {
+          stacked: true,
+          title: '群聊允许工具',
+          desc: '群聊中仅允许调用此处列出的工具，其他工具一律拒绝；留空表示群里不允许任何工具。',
+          children: [
+            h(TagInput, {
+              id: 'qs-allow-tools',
+              key: 'input',
+              values: allow,
+              onChange: setAllow,
+              candidates: TOOL_CANDIDATES,
+              placeholder: '选择或输入群聊允许的工具...',
+              ariaLabel: '群聊允许工具',
+              tagClass: 'qs-tag-info',
+              tipOf: toolTipOf,
+            }),
+            h('p', { className: 'qs-note', key: 'effective' },
+              `当前实际生效：${(Array.isArray(guard.groupTools) ? guard.groupTools : []).join('、') || '（空，群里什么工具都不给）'}`),
+          ],
+        }),
+
+        h(GroupTitle, { title: '私聊权限控制' }),
+        h(Row, {
+          stacked: true,
+          title: '私聊特权用户（User ID）',
+          desc: '名单中的用户在私聊中可以调用所有宿主工具，但全局禁用工具除外。'
+            + '私聊特权用户名单只影响私聊权限，不改变群聊权限。',
+          children: [
+            h(TagInput, {
+              id: 'qs-privileged-users',
+              key: 'input',
+              values: privilegedUsers,
+              onChange: setPrivilegedUsers,
+              candidates: [],
+              placeholder: '输入用户 ID 后回车添加...',
+              ariaLabel: '私聊特权用户（User ID）',
+              tagClass: 'qs-tag-neutral',
+            }),
+            // 专用字段：只显示最近一次私聊消息的 senderId（与 lastDecision 分开，私聊不记正文/日志）。
+            h('p', { className: 'qs-note', key: 'sender' },
+              '最近私聊发送者：',
+              h('span', { className: 'qs-mono' },
+                typeof state.lastPrivateSenderId === 'string' && state.lastPrivateSenderId !== ''
+                  ? state.lastPrivateSenderId
+                  : '暂无（在私聊里说一句话后就有）'
+              )
+            ),
+            h('p', { className: 'qs-note', key: 'sender-hint' },
+              '与「允许使用 / 的发送者 ID」口径相同：都取平台入站消息的 senderId，精确匹配、区分大小写。',
+              '这里只显示私聊用户 openid（与群成员 openid 可能不同）；只记 ID，不记私聊正文。'
+            ),
+          ],
+        }),
+        h(Row, {
+          stacked: true,
+          title: '普通私聊用户允许工具',
+          desc: '不在特权用户名单中的用户，在私聊中仅允许调用此处列出的工具；留空表示不允许任何工具。',
+          children: [
+            h(TagInput, {
+              id: 'qs-private-allow',
+              key: 'input',
+              values: privateAllow,
+              onChange: setPrivateAllow,
+              candidates: TOOL_CANDIDATES,
+              placeholder: '选择或输入私聊允许的工具...',
+              ariaLabel: '普通私聊用户允许工具',
+              tagClass: 'qs-tag-info',
+              tipOf: toolTipOf,
+            }),
+            h('p', { className: 'qs-note', key: 'effective' },
+              `当前实际生效：${(Array.isArray(guard.privateTools) ? guard.privateTools : []).join('、') || '（空，普通私聊用户什么工具都不给）'}`),
+            h('p', { className: 'qs-note', key: 'auto' },
+              '自动条目由保存流程写入群聊与私聊允许清单：图片模式为 agent 时写入 read_image、qqbot_describe_image；机器人资料组件启用时写入 qqbot_bot_profile。'),
+          ],
+        }),
+
+        // 星号说明：只剩机器人工作区是建会话时读一次；目录边界与工具权限每次调用现读。
         h('p', { className: 'qs-note', style: { padding: '10px 0 0' } },
-          '* 带星号的三项只在建会话时读一次：改完在 QQ 里发 /new 重开一个会话才会用上新设置，',
-          '正在用的旧会话保持原样。没有星号的设置保存后立即生效。'
+          '* 带星号的一项只在建会话时读一次：改完在 QQ 里发 /new 重开一个会话才会用上新设置，',
+          '正在用的旧会话保持原样。额外受管目录、工具权限四项与其余没有星号的设置保存后立即生效。'
         ),
 
         // ── 群内状态（官方 bot_state / info，只读） ──

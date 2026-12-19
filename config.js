@@ -271,17 +271,27 @@ export function findOutOfRange(input) {
 export const DEFAULT_GROUP_TOOLS = ['web_search']
 
 /**
+ * 普通私聊用户允许工具的默认值。
+ *
+ * 私聊同样走白名单：不在「私聊特权用户」里的用户，只能调用 `guard.privateAllow`
+ * 里的工具；显式保存为空数组 = 普通私聊用户什么工具都不给。缺省（旧配置里没有
+ * 这个字段）用这份默认值，避免升级后普通私聊用户连最基础的搜索都用不了。
+ */
+export const DEFAULT_PRIVATE_TOOLS = ['web_search']
+
+/**
  * 自动条目的固定名单。这三个名字不归用户手工维护：
  *   - `read_image`、`qqbot_describe_image` 跟图片模式走（`image.mode = 'agent'` 时才有意义，
  *     其它档位下图片根本不会到 agent 手上）；
  *   - `qqbot_bot_profile` 跟 self 子组件走（组件停用时工具根本不存在，白名单里有也没用）。
  * 保存（index.js 的 save）和启动（apply 的内存物化）都会按当前状态重算这三个名字：
  * 条件满足 → 写进清单（页面可见）；条件消失 → 从清单移除；用户自己填的条目永远不动。
+ * 群聊允许清单（guard.allow）与普通私聊允许清单（guard.privateAllow）共用同一套自动条目。
  */
 export const AUTO_GROUP_TOOLS = ['read_image', 'qqbot_describe_image', 'qqbot_bot_profile']
 
 /**
- * 计算当前应该自动写进群聊放行清单的条目。
+ * 计算当前应该自动写进工具允许清单的条目。
  *
  * `qqbot_describe_image` 与 `read_image` 同条件（agent 档）：官方视觉理解开着时它才存在，
  * 关着时条目空转无害；群里能不能看图还取决于图片档位（placeholder/ignore 下没图可看）。
@@ -300,28 +310,38 @@ export function autoGroupTools(imageMode, selfActive) {
 }
 
 /**
- * 把自动条目物化进群聊放行清单（纯函数）。
+ * 把自动条目物化进工具允许清单（纯函数）。
  *
  * 清单 = 用户条目 ∪ 当前自动条目：先剔掉旧名单里的自动条目（不管是谁写进去的），
- * 再按「用户条目在前、自动条目在后」合并去重（忽略大小写，与受管目录的口径一致）。
+ * 再按「用户条目在前、自动条目在后」合并去重（精确保留原始名称，不做大小写转换）。
  * 结果里没有暗格——设置页展示的每一行都是真实生效的。
  *
  * @param allow - 现有清单（可能 undefined / 含旧自动条目）。
  * @param auto - `autoGroupTools` 的结果。
  * @returns 物化后的清单（数组）。
  */
-export function materializeGroupAllow(allow, auto) {
+export function materializeToolAllow(allow, auto) {
   const base = Array.isArray(allow)
     ? allow.filter((name) => !AUTO_GROUP_TOOLS.includes(String(name).trim()))
     : []
   const merged = []
   for (const name of [...base, ...auto]) {
     const key = String(name).trim()
-    if (key !== '' && !merged.some((existing) => existing.toLowerCase() === key.toLowerCase())) {
+    if (key !== '' && !merged.includes(key)) {
       merged.push(key)
     }
   }
   return merged
+}
+
+/** 群聊允许清单物化（与普通私聊清单共用同一算法，保留旧函数名给现有调用方）。 */
+export function materializeGroupAllow(allow, auto) {
+  return materializeToolAllow(allow, auto)
+}
+
+/** 普通私聊允许清单物化。 */
+export function materializePrivateAllow(allow, auto) {
+  return materializeToolAllow(allow, auto)
 }
 
 export const DEFAULT_CONFIG = {
@@ -416,9 +436,14 @@ export const DEFAULT_CONFIG = {
   },
   guard: {
     extras: [],
+    // 全局禁用工具：所有会话、所有用户（含私聊特权用户）都不能调用，优先级最高。
     deny: [],
-    // 群聊放行清单，空数组 = 群里不给任何工具（read_image 另按图片模式追加）。
+    // 群聊允许工具：群聊只允许调用清单内的工具，空数组 = 群里不给任何工具。
     allow: [...DEFAULT_GROUP_TOOLS],
+    // 私聊特权用户（User ID）：私聊里可以调用所有未被全局禁用的工具（只影响私聊）。
+    privilegedUsers: [],
+    // 普通私聊用户允许工具：不在特权名单里的私聊用户只能调用这里列出的工具。
+    privateAllow: [...DEFAULT_PRIVATE_TOOLS],
   },
   // 冷场处理（见 idle.js），三种模式共用同一个触发器
   // （最后一条是被语义判「不回」的那条 + 安静超过 minutes 分钟），区别只在触发后的动作：
@@ -766,9 +791,13 @@ export function normalizeConfig(input = {}) {
     },
     guard: {
       extras: cleanList(guard.extras, 35),
+      // 全局禁用工具：所有会话、所有用户都拒绝（精确匹配，保留原始名称）。
       deny: cleanList(guard.deny, 100),
       // 缺省（没这个键）用默认清单；显式空数组就是「群里什么工具都不给」。
       allow: cleanList(guard.allow ?? DEFAULT_CONFIG.guard.allow, 50),
+      // 旧配置没有下面两个字段：缺省用默认值，显式空数组保持为空（拒绝所有）。
+      privilegedUsers: cleanIds(guard.privilegedUsers, 100),
+      privateAllow: cleanList(guard.privateAllow ?? DEFAULT_CONFIG.guard.privateAllow, 50),
     },
     idle: {
       // 默认关：只有设置页明确打开才生效。

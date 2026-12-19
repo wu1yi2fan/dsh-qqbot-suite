@@ -41,6 +41,7 @@ import {
   managedWorkspaces,
   mediaDirOf,
   materializeGroupAllow,
+  materializePrivateAllow,
   missesPathOf,
   normalizeConfig,
   patchPathOf,
@@ -1514,14 +1515,15 @@ function createSuite(ctx, rawConfig) {
   // 这里在**内存里**物化一次，设置页立刻展示真实生效清单；落盘交给下一次保存
   // （materializeGroupAllow 幂等，重复物化无害）。self 子插件的 apply 可能排在套件
   // 之后，启动时的 selfActive 只能尽力而为——以保存时的重算为准。
-  config.guard.allow = materializeGroupAllow(
-    config.guard.allow,
-    autoGroupTools(config.image.mode, isSelfActive()),
-  )
+  const startupAutoTools = autoGroupTools(config.image.mode, isSelfActive())
+  config.guard.allow = materializeGroupAllow(config.guard.allow, startupAutoTools)
+  config.guard.privateAllow = materializePrivateAllow(config.guard.privateAllow, startupAutoTools)
   applyLogPaths(paths, rawConfig)
   const listeners = new Set()
   const runtime = {
     lastDecision: null,
+    // 最近一次私聊消息的发送者 ID（平台 senderId，仅内存，不记正文、不写日志）。
+    lastPrivateSenderId: '',
     semanticCalls: 0,
     semanticFailures: 0,
     // 判定链路健康度：连续失败到阈值就在设置页报「已降级」，别让故障只留在日志里。
@@ -1542,6 +1544,9 @@ function createSuite(ctx, rawConfig) {
     // 运行期观测值要等机器人建立第一个会话才有；在那之前设置页和 guard 都拿它顶上，
     // 否则「机器人还没回过话」就等于「工作区未知」——2026-11-14 就是这么空了一整天。
     officialCwd: '',
+    // 官方 qqbot_send_file 的白名单事实（gate.js 从 loader / SessionManager 读来）：
+    // `{ restrictPaths, extraRoots, cwd }`。guard 用它和受管目录取并集。
+    officialSendFile: null,
     // 设置页「立即回复」的钩子（gate.js 注册）。没装 gate 时是 null。
     idleHooks: null,
     // 群健康缓存：at = 成功时间，attemptAt = 上次尝试（含失败），用于节流。
@@ -1985,6 +1990,7 @@ function createSuite(ctx, rawConfig) {
     status() {
       return {
         lastDecision: runtime.lastDecision,
+        lastPrivateSenderId: runtime.lastPrivateSenderId,
         semanticCalls: runtime.semanticCalls,
         semanticFailures: runtime.semanticFailures,
         semanticHealth: readJudgeHealth(),
@@ -1992,6 +1998,11 @@ function createSuite(ctx, rawConfig) {
     },
     setGateStatus(patch) {
       if (patch !== null && typeof patch === 'object') runtime.lastDecision = patch
+    },
+    /** 记下最近一次私聊发送者 ID（gate.js 在 report 里调用；只存 ID，不落盘）。 */
+    notePrivateSender(senderId) {
+      const id = typeof senderId === 'string' ? senderId.trim() : ''
+      if (id !== '') runtime.lastPrivateSenderId = id.slice(0, 64)
     },
     /**
      * 记住机器人实例（gate.js 在 emit 里捕获）。
@@ -2026,6 +2037,26 @@ function createSuite(ctx, rawConfig) {
      */
     noteOfficialCwd(cwd) {
       runtime.officialCwd = typeof cwd === 'string' ? cwd.trim() : ''
+    },
+    /**
+     * 记住官方 qqbot_send_file 的生效白名单事实（gate.js 传入）。
+     *
+     * guard 判该工具时把「官方允许范围」与套件受管目录取并集；这里只存内存快照，
+     * 不写盘、不碰官方配置文件。
+     */
+    noteOfficialSendFile(info) {
+      if (info === null || typeof info !== 'object') return
+      runtime.officialSendFile = {
+        restrictPaths: info.restrictPaths !== false,
+        extraRoots: Array.isArray(info.extraRoots)
+          ? info.extraRoots.filter((item) => typeof item === 'string')
+          : [],
+        cwd: typeof info.cwd === 'string' ? info.cwd.trim() : '',
+      }
+    },
+    /** 官方 qqbot_send_file 白名单事实的快照；还没拿到时返回 null。 */
+    officialSendFile() {
+      return runtime.officialSendFile
     },
     /**
      * 实际生效的工作区：观测值优先，退到配置值。
@@ -2405,10 +2436,9 @@ function createSuite(ctx, rawConfig) {
       // → read_image + qqbot_describe_image；self 组件启用 → qqbot_bot_profile）。
       // 模式切走 / 组件关闭时自动条目随之移除，用户自己填的条目永远不动——
       // 页面展示的清单就是真实生效的，没有运行时暗格（见 config.js materializeGroupAllow）。
-      next.guard.allow = materializeGroupAllow(
-        next.guard.allow,
-        autoGroupTools(next.image.mode, isSelfActive()),
-      )
+      const autoTools = autoGroupTools(next.image.mode, isSelfActive())
+      next.guard.allow = materializeGroupAllow(next.guard.allow, autoTools)
+      next.guard.privateAllow = materializePrivateAllow(next.guard.privateAllow, autoTools)
 
       writeConfig(paths.settings, next)
       config = next
@@ -2476,16 +2506,22 @@ function createSuite(ctx, rawConfig) {
           defaultWorkspace: process.cwd().replace(/\\/g, '/'),
           extras: [...config.guard.extras],
           deny: [...config.guard.deny],
-          // 群聊放行清单（含保存时物化的自动条目）+ 实际生效清单（应与 allow 一致，
+          // 群聊允许清单（含保存时物化的自动条目）+ 实际生效清单（应与 allow 一致，
           // 列出来是给页面做一致性对照的）。
           allow: [...config.guard.allow],
           groupTools: [...groupAllowedTools(config.guard.allow)],
+          // 私聊权限：特权用户名单 + 普通私聊用户允许工具（同样含自动条目）。
+          privilegedUsers: [...config.guard.privilegedUsers],
+          privateAllow: [...config.guard.privateAllow],
+          privateTools: [...groupAllowedTools(config.guard.privateAllow)],
           // 上次建会话时 deny 挂上了哪些、哪几个没成（名字写错时唯一看得见的地方）。
           denyResult: runtime.denyResult,
           managed,
-          enabled: managed.length > 0 && config.guard.deny.length > 0,
+          // 目录边界已启用：至少有一个允许目录（机器人工作区或额外受管目录）。
+          enabled: managed.length > 0,
         },
         lastDecision: runtime.lastDecision,
+        lastPrivateSenderId: runtime.lastPrivateSenderId,
         semanticCalls: runtime.semanticCalls,
         semanticFailures: runtime.semanticFailures,
         semanticHealth: readJudgeHealth(),
@@ -2553,10 +2589,10 @@ function createSuite(ctx, rawConfig) {
 /**
  * 保存前后差了什么：哪些项必须 `/new` 才生效、是否还有别的改动。
  *
- * 只有三项是「建会话那一刻读一次」的：
- *   - 机器人工作区：agent 的 cwd 在创建时定下，旧会话 resume 不重读；
- *   - 额外受管目录：决定哪些 agent 被挂防护，也在创建时判定；
- *   - 禁用的全局工具：走 `agent.ctx.tools.restrict`，同样只在 `agent/created` 挂一次。
+ * 只有机器人工作区是「建会话那一刻读一次」的：agent 的 cwd 在创建时定下，旧会话 resume 不重读。
+ * 额外受管目录（目录边界允许根）与工具权限（全局禁用 / 群聊允许 / 私聊特权与允许）都在 guard 的
+ * pre-execute 回调里每次调用现读，保存后立即生效；`agent/created` 的 tools.restrict 只作模型工具
+ * 列表过滤的 best effort。
  * 其余设置（模式、唤醒词、语义、超时、消息合并、上下文、媒体、斜杠名单、调试）都是每次判断现读。
  *
  * `media.files/bytes` 会随清理变化，不算改动，只比 `maxFiles`。
@@ -2565,8 +2601,6 @@ export function describeSave(before, after) {
   const differs = (a, b) => JSON.stringify(a ?? null) !== JSON.stringify(b ?? null)
   const needsNewSession = []
   if (differs(before?.guard?.workspace, after?.guard?.workspace)) needsNewSession.push('机器人工作区')
-  if (differs(before?.guard?.extras, after?.guard?.extras)) needsNewSession.push('额外受管目录')
-  if (differs(before?.guard?.deny, after?.guard?.deny)) needsNewSession.push('禁用的全局工具')
 
   const others = (state) => JSON.stringify({
     mode: state?.mode,
@@ -2581,8 +2615,11 @@ export function describeSave(before, after) {
     merge: state?.merge,
     history: state?.history,
     idle: state?.idle,
-    // guard.allow 每次工具调用都现读，属「立即生效」那一组；deny/extras 已在上面按 * 处理。
+    // 工具权限四项都在工具调用时现读，属「立即生效」那一组；extras/workspace 已在上面按 * 处理。
     guardAllow: state?.guard?.allow,
+    guardDeny: state?.guard?.deny,
+    guardPrivilegedUsers: state?.guard?.privilegedUsers,
+    guardPrivateAllow: state?.guard?.privateAllow,
     mediaMaxFiles: state?.media?.maxFiles,
     promptOverrides: state?.promptOverrides,
   })

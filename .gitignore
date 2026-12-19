@@ -2,6 +2,7 @@
 node_modules/
 *.tgz
 npm-debug.log*
+dist/
 
 # 本机日志（插件的调试日志正常写在 <im-qqbot.cwd>/logs，这里兜底）
 *.log

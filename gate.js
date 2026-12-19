@@ -55,6 +55,8 @@ import {
 // （turn-origin.js）只把 schedule/internal 回合主动推到群，user 来源的
 // 补话会被当成 external 在默认策略下丢弃（见 ./host.js 的注释）。
 import { setHostLlm, userMessageOf, scheduledMessageOf } from './host.js'
+// 官方会话身份（群/私聊 + 平台 senderId）交给 guard 的工具权限判定；共享 WeakMap 挂在 globalThis 上。
+import { noteQqSession } from './guard.js'
 
 export const name = 'qqbot-suite-gate'
 export const inject = ['qqbotSuite']
@@ -100,6 +102,8 @@ function createState() {
     startedAt: Date.now(),
     /** dsh-qqbot 的 SessionManager（见 installSessionCapture：patch getOrCreate 捕获） */
     sessionManager: null,
+    /** loader 里官方 sendFile 白名单的原始配置（同步受管目录时作基线，别覆盖用户配置） */
+    officialSendFile: null,
     /** 正在触发主动发言的群：30 秒扫一轮，别让同一群排队撞两次 */
     idleBusy: new Set(),
     /**
@@ -1451,8 +1455,15 @@ function report(target, ctx, allow, reason, images = '', error = '') {
     // 和「关键词没匹配到」（本来就该静默，补回等于把模式改成全部回复）。
     if (ctx !== null && typeof ctx === 'object') ctx.suiteReason = reason
     const msg = ctx?.message ?? {}
-    // 只为群聊里的真人消息记状态/日志：私聊和 bot 回声不污染调试文件。
-    if (msg.kind !== 'group' || msg.senderIsBot === true) return
+    if (msg.senderIsBot === true) return
+    // 私聊只把发送者 ID 记到内存（不写调试日志、不记正文、不覆盖 lastDecision），
+    // 给设置页「私聊特权用户」直接抄私聊 user openid 用。
+    if (msg.kind !== 'group') {
+      const senderId = typeof msg.senderId === 'string' ? msg.senderId.trim() : ''
+      if (senderId !== '') target.suite.notePrivateSender?.(senderId)
+      return
+    }
+    // 群聊里的真人消息才记最近一次判断并写调试日志。
     const entry = {
       at: Date.now(),
       allow,
@@ -1665,14 +1676,27 @@ function officialQqbotFacts(ctx) {
       const name = typeof options.name === 'string' ? options.name : ''
       if (options.id !== 'im-qqbot' && name !== OFFICIAL_QQBOT_PACKAGE && !name.endsWith('/dsh-qqbot')) continue
       const config = options.config !== null && typeof options.config === 'object' ? options.config : {}
+      const sendFile = config.sendFile !== null && typeof config.sendFile === 'object' ? config.sendFile : {}
       return {
         found: true,
         disabled: entry.disabled === true,
         requireMention: typeof config.requireMention === 'boolean' ? config.requireMention : undefined,
         cwd: typeof config.cwd === 'string' ? config.cwd.trim() : '',
+        sendFile: {
+          restrictPaths: sendFile.restrictPaths !== false,
+          extraRoots: Array.isArray(sendFile.extraRoots)
+            ? sendFile.extraRoots.filter((item) => typeof item === 'string')
+            : [],
+        },
       }
     }
-    return { found: false, disabled: false, requireMention: undefined, cwd: '' }
+    return {
+      found: false,
+      disabled: false,
+      requireMention: undefined,
+      cwd: '',
+      sendFile: { restrictPaths: true, extraRoots: [] },
+    }
   } catch {
     return undefined
   }
@@ -1791,6 +1815,66 @@ function sessionEntrypoints(dirs) {
 function noteWorkspaceOf(target, manager) {
   const cwd = manager?.config?.cwd
   if (typeof cwd === 'string' && cwd.trim() !== '') target.suite?.noteBotWorkspace?.(cwd)
+  // 官方 qqbot_send_file 的白名单与「受管目录」取并集：把 guard.extras 同步进官方
+  // 运行期 sendFile.extraRoots，再把当前白名单事实交给套件（guard 判定用）。
+  try {
+    syncOfficialSendFileExtras(target, manager)
+    noteOfficialSendFileOf(target, manager)
+  } catch {
+    // 官方配置结构不认识时不影响其它功能（guard 仍按受管目录判）
+  }
+}
+
+/**
+ * 把套件的「额外受管目录」并进官方 qqbot_send_file 的运行期白名单。
+ *
+ * 官方 send-media.js:isPathAllowed() 每次调用都现读 `config.sendFile.extraRoots`，
+ * 而 gateway/bootstrap.js 里 SessionManager 与 registerSendFileTool 共用同一个
+ * config 对象，所以写入 manager.config.sendFile.extraRoots 会直接作用于官方检查。
+ * 只改内存，不写文件；原始值（loader 配置里的 extraRoots）存在 target.officialSendFile，
+ * 每次从原始值重建，删除某个受管目录后能撤回，不把用户自己配的 extraRoots 冲掉。
+ */
+function syncOfficialSendFileExtras(target, manager) {
+  const sendFile = manager?.config?.sendFile
+  if (sendFile === null || typeof sendFile !== 'object') return false
+  const baseline = target?.officialSendFile?.extraRoots
+  if (!Array.isArray(baseline)) return false
+  const extras = target?.suite?.current?.()?.guard?.extras
+  const merged = []
+  const seen = new Set()
+  for (const item of [...baseline, ...(Array.isArray(extras) ? extras : [])]) {
+    if (typeof item !== 'string') continue
+    const text = item.trim()
+    if (text === '') continue
+    const key = text.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(text)
+  }
+  const current = Array.isArray(sendFile.extraRoots) ? sendFile.extraRoots : []
+  const same = current.length === merged.length && current.every((item, index) => item === merged[index])
+  if (same) return true
+  try {
+    sendFile.extraRoots = merged
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 把官方 sendFile 白名单的当前事实交给套件（guard 算并集用）。 */
+function noteOfficialSendFileOf(target, manager) {
+  const sendFile = manager?.config?.sendFile
+  if (sendFile === null || typeof sendFile !== 'object') return
+  try {
+    target?.suite?.noteOfficialSendFile?.({
+      restrictPaths: sendFile.restrictPaths !== false,
+      extraRoots: Array.isArray(sendFile.extraRoots) ? [...sendFile.extraRoots] : [],
+      cwd: typeof manager?.config?.cwd === 'string' ? manager.config.cwd : '',
+    })
+  } catch {
+    // 记不下不影响 guard 的受管目录边界
+  }
 }
 
 /**
@@ -1828,6 +1912,17 @@ function patchSessionModule(mod, logger) {
       noteWorkspaceOf(target, this)
     } catch {
       // 存不下不影响这次会话
+    }
+    // getOrCreate(scope, peerId, senderId, replyTarget)：scope/senderId 是平台入站给出的可信身份，
+    // 记到 agent 上供 guard 的工具权限判定使用（私聊特权名单必须按这个 ID 精确匹配）。
+    try {
+      noteQqSession(record?.agent, {
+        scope: typeof args[0] === 'string' ? args[0] : record?.scope,
+        peerId: typeof args[1] === 'string' ? args[1] : record?.peerId,
+        senderId: typeof args[2] === 'string' ? args[2] : record?.senderId,
+      })
+    } catch {
+      // 记不上身份时 guard 会按「身份缺失」拒绝，不影响会话本身
     }
     return record
   }
@@ -2592,6 +2687,27 @@ async function install(ctx) {
   } catch {
     // 记不下不影响闸门
   }
+  // 官方 sendFile 白名单的原始配置（loader 的合并配置）作同步基线；loader 缺席时记 null，
+  // 不动官方 config，guard 只按套件受管目录判。
+  try {
+    const factsSendFile = plan.facts?.sendFile
+    active().officialSendFile = factsSendFile !== null && typeof factsSendFile === 'object'
+      ? {
+          restrictPaths: factsSendFile.restrictPaths !== false,
+          extraRoots: Array.isArray(factsSendFile.extraRoots)
+            ? factsSendFile.extraRoots.filter((item) => typeof item === 'string')
+            : [],
+        }
+      : null
+    active().suite?.noteOfficialSendFile?.({
+      restrictPaths: active().officialSendFile?.restrictPaths !== false,
+      extraRoots: active().officialSendFile?.extraRoots ? [...active().officialSendFile.extraRoots] : [],
+      cwd: plan.facts?.cwd,
+    })
+    if (active().sessionManager !== null) noteWorkspaceOf(active(), active().sessionManager)
+  } catch {
+    // 记不下不影响闸门
+  }
   active().suite?.logDebug?.({
     reason: 'gate-install',
     allow: true,
@@ -2757,6 +2873,11 @@ async function runGate(ctx, suite) {
       } catch {
         // 改不了落盘路径就继续写旧位置
       }
+      try {
+        if (active().sessionManager !== null) noteWorkspaceOf(active(), active().sessionManager)
+      } catch {
+        // 同步官方 sendFile 白名单失败不影响闸门本身
+      }
     }), 'qqbot-suite:gate-config')
   } catch {
     // 没有 effect 能力时只应用启动时的配置
@@ -2786,6 +2907,7 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   // profile / 官方插件发现（loader 优先、env 猜测退路；三个都是纯函数，接假 ctx）
   loaderProfileDir: (ctx) => loaderProfileDir(ctx),
   officialQqbotFacts: (ctx) => officialQqbotFacts(ctx),
+  syncOfficialSendFileExtras,
   scanPlan: (ctx) => scanPlan(ctx),
   // 会话捕获：0.5.6 起只有 getOrCreate 一条路径，接一个假模块就能验证捕获
   patchSessionModule,
