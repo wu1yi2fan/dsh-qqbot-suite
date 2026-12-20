@@ -483,6 +483,24 @@ window.__ModuleLoader__.load({
 .qs-guide-row { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 18px; }
 .qs-guide-key { flex: none; min-width: 108px; font-weight: 600; color: var(--dsw-alias-label-primary, #0f1115); }
 .qs-guide-val { flex: 1; min-width: 220px; color: var(--dsw-alias-label-secondary, #61666b); }
+
+/* 实验开关 / 缺会话确认弹窗：自绘遮罩，不依赖宿主是否提供 Dialog 原语。 */
+.qs-modal-mask {
+  position: fixed; inset: 0; z-index: 100;
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+  background: rgba(0, 0, 0, .38);
+}
+.qs-modal {
+  box-sizing: border-box; width: min(460px, 100%);
+  padding: 18px 20px 14px; border-radius: var(--dsw-radius-md, 10px);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, #fff));
+  color: var(--dsw-alias-label-primary, #0f1115);
+  border: .5px solid var(--dsw-alias-border-l4, rgba(0,0,0,.15));
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .22);
+}
+.qs-modal-title { margin: 0 0 8px; font-size: 15px; font-weight: 500; line-height: 22px; }
+.qs-modal-body { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary, #61666b); white-space: pre-line; }
+.qs-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 `
 
     const MODES = [
@@ -640,6 +658,7 @@ window.__ModuleLoader__.load({
         'group-image-only': '纯图片消息',
         'bot-echo': '机器人自己的回声',
         'no-match': '没叫它',
+        'wake-up': '唤醒放行（缺会话）',
       }
       const label = reasons[decision.reason] ?? String(decision.reason ?? '未知').replace(/^semantic-error:.*/, '语义判断失败')
       const action = decision.allow === true ? '放行' : '忽略'
@@ -669,23 +688,38 @@ window.__ModuleLoader__.load({
      * `ok` 是「有没有真的发到群里」，跟「该不该回」是两件事，别和上周的判定混着看。
      */
     function idleRowLabel(item) {
+      // 沉默记录（出站拦截）：Agent 自己决定不说，不是故障。
+      // 保留 reason 和被拦下的原文方便排查，细节看 debug.log。
+      if (item?.kind === 'drop') {
+        const reason = typeof item?.reason === 'string' && item.reason !== '' ? item.reason : '未知'
+        const dropText = typeof item?.text === 'string' && item.text !== '' ? ` 「${item.text}」` : ''
+        return `机器人选择沉默 · ${reason}${dropText}`
+      }
       // 链式第二步（补回发过、没人接、再找话题）单独认出来，不然事后分不清
       // 「冷场找的话」和「接完话没人接又找的」。
       const kind = item?.kind === 'missed'
-        ? '回复被语义识别拦截的消息'
+        ? '回复被语义拦截的消息'
         : item?.kind === 'chat'
-          ? (item?.reason === 'chain' ? '接话没人接，找话题' : '自己找话')
-          : item?.kind === 'drop'
-            ? '占位符被拦下'
-            : '主动发言'
+          ? (item?.reason === 'chain' ? '接话没人接，找话题' : '找话题')
+          : '主动发言'
       // 手动点「立即回复」的那几次要认出来，否则事后分不清「它自己开的口」和「我让它开的口」。
       const by = item?.trigger === 'manual' ? '（手动）' : ''
-      const outcome = item?.ok === true ? '已发出' : `没发出去（${item?.reason ?? '未知'}）`
+      // `ok` 只表示「这一轮成功交给了 Agent」，后面说不说、说什么由它自己定
+      // （空输出、被拦下的占位符会另记一条「机器人选择沉默」）。不能写「已发出」，
+      // 否则后面拼的原消息会被读成 Agent 发出去的话。
+      const outcome = item?.ok === true ? '已唤起 Agent' : `没发出去（${item?.reason ?? '未知'}）`
       const who = typeof item?.name === 'string' && item.name !== ''
         ? item.name
         : (typeof item?.sender === 'string' ? item.sender : '')
-      const text = typeof item?.text === 'string' && item.text !== '' ? `「${item.text}」` : ''
-      return `${kind}${by} · ${outcome}${who === '' ? '' : ` · ${who}`}${text === '' ? '' : ` ${text}`}`
+      // `who` / `text` 是触发这次冷场的**群友原消息**，不是 Agent 说的话。
+      // 行内 `qs-status-val` 是 white-space: pre-line，所以这里的 `\n` 会真换行：
+      // 触发类型和结果在第一行，`原消息` 紧跟在后面，发送者和原文换到下一行，
+      // 避免原消息被读成 Agent 说的话。
+      const hasText = typeof item?.text === 'string' && item.text !== ''
+      const source = who === '' && !hasText
+        ? ''
+        : ` · 原消息\n${who}${hasText ? `${who === '' ? '' : ' '}「${item.text}」` : ''}`
+      return `${kind}${by} · ${outcome}${source}`
     }
 
     // ── 内置原语 + 兜底 ───────────────────────────────────────────────
@@ -887,6 +921,37 @@ window.__ModuleLoader__.load({
         disabled: props.disabled === true,
         onClick: props.onClick,
       }, props.children)
+    }
+
+    /** 自绘确认弹窗：点遮罩或按 Esc 等同取消，确认/取消都交回调用方。 */
+    function ConfirmDialog(props) {
+      react.useEffect(() => {
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') props.onCancel()
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [props.onCancel])
+      return h('div', {
+        className: 'qs-modal-mask',
+        onClick: (event) => {
+          if (event.target === event.currentTarget) props.onCancel()
+        },
+      },
+        h('div', {
+          className: 'qs-modal',
+          role: 'alertdialog',
+          'aria-modal': 'true',
+          'aria-label': props.title,
+        },
+          h('div', { className: 'qs-modal-title' }, props.title),
+          h('div', { className: 'qs-modal-body' }, props.body),
+          h('div', { className: 'qs-modal-actions' },
+            h(ActionButton, { variant: 'outline', size: 'sm', onClick: props.onCancel }, props.cancelLabel ?? '取消'),
+            h(ActionButton, { variant: 'primary', size: 'sm', onClick: props.onConfirm }, props.confirmLabel ?? '确认')
+          )
+        )
+      )
     }
 
     /**
@@ -1172,7 +1237,7 @@ window.__ModuleLoader__.load({
       const [idleGroupPick, setIdleGroupPick] = react.useState('')
       const [idleFireBusy, setIdleFireBusy] = react.useState(false)
       const [idleFireNote, setIdleFireNote] = react.useState(null)
-      const [wakeWords, setWakeWords] = react.useState('')
+      const [wakeWords, setWakeWords] = react.useState([])
       const [slashIds, setSlashIds] = react.useState('')
       const [imageMode, setImageMode] = react.useState('placeholder')
       // 回复消息类型：auto = 按正文判断（默认），text / markdown = 不判断。
@@ -1208,6 +1273,9 @@ window.__ModuleLoader__.load({
       const [idleHourStart, setIdleHourStart] = react.useState('9')
       const [idleHourEnd, setIdleHourEnd] = react.useState('24')
       const [idleCatchUp, setIdleCatchUp] = react.useState(true)
+      const [idleWakeUp, setIdleWakeUp] = react.useState(false)
+      // 实验开关确认弹窗：null = 关闭；'enable' = 开启前警告；'fire' = 立即回复缺会话确认。
+      const [idleWakeDialog, setIdleWakeDialog] = react.useState(null)
       const [timeoutMs, setTimeoutMs] = react.useState('8000')
       // 判断模型：'' = 跟随默认模型，'provider/model' = 指定，MODEL_MANUAL = 用手填的那串。
       const [modelPick, setModelPick] = react.useState('')
@@ -1298,7 +1366,7 @@ window.__ModuleLoader__.load({
         setMode(next.mode ?? 'keywords')
         setBotName(next.botName ?? '')
         setSelfActive(next.selfActive === true)
-        setWakeWords((next.wakeWords ?? []).join('\n'))
+        setWakeWords(Array.isArray(next.wakeWords) ? [...next.wakeWords] : [])
         setSlashIds((next.slash?.allowIds ?? []).join('\n'))
         setImageMode(next.image?.mode ?? 'placeholder')
         setDebug(next.debug === true)
@@ -1326,6 +1394,7 @@ window.__ModuleLoader__.load({
         setIdleHourStart(String(next.idle?.hoursStart ?? 9))
         setIdleHourEnd(String(next.idle?.hoursEnd ?? 24))
         setIdleCatchUp(next.idle?.catchUpOnStart !== false)
+        setIdleWakeUp(next.idle?.wakeUpOnMissingSession === true)
         // 「立即回复」默认选最近活跃的那个群；已经选过且还在列表里就保持不动
         // （保存一次设置就把用户的选择重置掉很烦）。
         {
@@ -1470,8 +1539,9 @@ window.__ModuleLoader__.load({
 
       // 「立即回复」：不等阈值/冷却，现在就让它在选中的群里接一句。
       // 只合并冷场那两块（列表 + 群候选），不碰表单——和 refreshIdle 同一个理由。
-      const fireIdleNow = async () => {
+      const fireIdleNow = async (wakeUp = false) => {
         if (idleFireBusy) return
+        const armed = wakeUp === true
         setIdleFireBusy(true)
         setIdleFireNote(null)
         try {
@@ -1479,7 +1549,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ group: idleGroupPick }),
+            body: JSON.stringify({ group: idleGroupPick, ...(armed ? { wakeUp: true } : {}) }),
           })
           const data = await response.json().catch(() => null)
           if (data?.ok !== true) {
@@ -1495,6 +1565,10 @@ window.__ModuleLoader__.load({
               idleGroups: Array.isArray(data.state.idleGroups) ? data.state.idleGroups : [],
             }
             setState((prev) => (prev === null ? prev : { ...prev, ...patch }))
+          }
+          if (!armed && data.fired !== true && data.reason === 'no-session-manager' && data.canWakeUp === true) {
+            setIdleWakeDialog('fire')
+            return
           }
           setIdleFireNote({ kind: data.fired === true ? 'ok' : 'error', text: data.message ?? '' })
         } catch (error) {
@@ -1655,7 +1729,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({
               mode,
               botName: botName.trim(),
-              wakeWords: toList(wakeWords),
+              wakeWords,
               slash: {
                 allowIds: toList(slashIds),
               },
@@ -1701,6 +1775,7 @@ window.__ModuleLoader__.load({
                 hoursStart: numberOf(idleHourStart, 9),
                 hoursEnd: numberOf(idleHourEnd, 24),
                 catchUpOnStart: idleCatchUp,
+                wakeUpOnMissingSession: idleWakeUp,
               },
               guard: {
                 extras: toList(extras),
@@ -1883,6 +1958,15 @@ window.__ModuleLoader__.load({
       const missLogPath = state.semanticMisses?.logPath ?? ''
       const missFromLog = missRows.some((item) => item.source === 'log')
       const modeDesc = MODES.find((item) => item.value === mode)?.desc ?? ''
+
+      // 实验开关：从关到开一律先弹警告确认；取消则保持关闭。
+      const changeIdleWakeUp = (next) => {
+        if (next === true) {
+          setIdleWakeDialog('enable')
+          return
+        }
+        setIdleWakeUp(false)
+      }
 
       const messageClass = message === ''
         ? 'qs-msg'
@@ -2247,14 +2331,15 @@ window.__ModuleLoader__.load({
         h(Row, {
           stacked: true,
           title: '自定义唤醒词',
-          desc: '每行一个，除了机器人名字以外其他唤醒词都可以填入',
-          children: h('textarea', {
+          desc: '除了机器人名字以外其他唤醒词都可以填入，输入后按回车添加为标签',
+          children: h(TagInput, {
             id: 'qs-wake-words',
-            className: 'qs-textarea',
-            value: wakeWords,
-            spellCheck: false,
-            placeholder: '输入其他唤醒词，每行一个',
-            onChange: (event) => setWakeWords(event.target.value),
+            values: wakeWords,
+            onChange: setWakeWords,
+            candidates: [],
+            placeholder: '输入其他唤醒词，回车添加...',
+            ariaLabel: '自定义唤醒词',
+            tagClass: 'qs-tag-neutral',
           }),
         }),
 
@@ -2491,6 +2576,19 @@ window.__ModuleLoader__.load({
             control: h(Toggle, { checked: idleCatchUp, onChange: setIdleCatchUp, label: '重启后补回之前的消息' }),
           }) : null,
 
+          idleOn && semanticSelected ? h(Row, {
+            title: '强力守护（实验）',
+            hint: [
+              '重启后若群里消息都被语义判「不用回」，无法触发Agent回复，插件会一直拿不到官方会话管理器，导致冷场主动回复功能失效。',
+              '开启功能后，如果冷场回复发送失败，插件会放行下一条消息给Agent,不管这条消息的语义判定结果如何。',
+              '',
+              '代价：放行的消息会被 Agent 真实处理，导致Agent可能会回复这条消息；该次判断记为「唤醒放行」，不计入语义判断统计。',
+              '仅语义模式下可用，默认关闭。',
+            ].join('\n'),
+            desc: idleWakeUp ? '冷场回复发送失败时，下一条消息不经过语义识别判定。' : '功能关闭中。',
+            control: h(Toggle, { checked: idleWakeUp, onChange: changeIdleWakeUp, label: '缺会话时唤醒放行' }),
+          }) : null,
+
           // 冷场是独立触发源，不经过语义判定（否则「补回被拦下的那条」会自己把自己否掉）。
           // 所以它的记录单独一列：混进「该不该回」的统计会污染漏判样本。
           idleOn ? h(Row, {
@@ -2521,7 +2619,7 @@ window.__ModuleLoader__.load({
                   variant: 'outline',
                   size: 'sm',
                   disabled: idleFireBusy || idlePicked === null,
-                  onClick: fireIdleNow,
+                  onClick: () => { void fireIdleNow(false) },
                   title: '不等阈值和冷却，现在就把这个群最后一条消息按冷场链路交给 agent',
                 }, idleFireBusy ? '触发中…' : '立即回复'),
                 idleGroups.length > 1 ? h(MenuSelect, {
@@ -3469,6 +3567,41 @@ window.__ModuleLoader__.load({
         ) : null,
 
         ),
+
+        idleWakeDialog === 'enable' ? h(ConfirmDialog, {
+          title: '开启「冷场回复强力守护」（实验）',
+          body: [
+            '注意：你即将打开「冷场回复强力守护」功能。',
+            '这是一个实验性功能，开启后Agent可能无视语义识别标记，回复不该回复的内容。',
+            '如果冷场回复发送失败，插件会让Agent无视语义识别标记，回复下一条消息，哪怕这条消息不该被Agent回复。',
+            '',
+            '确定要开启吗？',
+          ].join('\n'),
+          confirmLabel: '确认开启',
+          cancelLabel: '取消',
+          onConfirm: () => {
+            setIdleWakeUp(true)
+            setIdleWakeDialog(null)
+          },
+          onCancel: () => setIdleWakeDialog(null),
+        }) : null,
+
+        idleWakeDialog === 'fire' ? h(ConfirmDialog, {
+          title: '冷场回复发送失败',
+          body: [
+            '冷场回复发送失败，需要让Agent先主动回复一条消息。',
+            '继续执行插件会无视语义识别标记，放行下一条消息给Agent让Agent回复。这可能导致Agent在群里回复一条不该回复的内容。',
+            '',
+            '是否继续？',
+          ].join('\n'),
+          confirmLabel: '继续',
+          cancelLabel: '取消',
+          onConfirm: () => {
+            setIdleWakeDialog(null)
+            void fireIdleNow(true)
+          },
+          onCancel: () => setIdleWakeDialog(null),
+        }) : null,
 
         savebar
       )

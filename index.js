@@ -2685,6 +2685,7 @@ function installRoutes(ctx, suite) {
           }, 503)
         }
         const wanted = typeof body?.group === 'string' ? body.group.trim() : ''
+        const wakeUp = body?.wakeUp === true
         // 不指定群就取「最近有消息」的那个：群里通常只有一个，少一步选择。
         const groups = suite.idleGroups()
         const group = wanted !== '' ? wanted : (typeof groups[0]?.group === 'string' ? groups[0].group : '')
@@ -2696,7 +2697,7 @@ function installRoutes(ctx, suite) {
         }
         let result
         try {
-          result = await hooks.fireNow(group)
+          result = await hooks.fireNow(group, { wakeUp })
         } catch (error) {
           result = { ok: false, message: `触发失败：${error instanceof Error ? error.message : String(error)}` }
         }
@@ -2705,6 +2706,8 @@ function installRoutes(ctx, suite) {
         return json({
           ok: true,
           fired: result?.ok === true,
+          reason: typeof result?.reason === 'string' ? result.reason : '',
+          canWakeUp: result?.canWakeUp === true,
           message: typeof result?.message === 'string' ? result.message : '',
           state: suite.snapshot(),
         })

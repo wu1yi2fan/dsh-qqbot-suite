@@ -469,6 +469,8 @@ export const DEFAULT_CONFIG = {
     // 重启后要不要把「启动前收到、当时没回」的消息补上。
     // 历史环是落盘的，重启会回填，默认就接着处理它们；关掉则重启即作废。
     catchUpOnStart: true,
+    // 实验开关：默认关。开启后冷场拿不到官方会话管理器时，放行下一条真人普通群消息一次（跳过语义判定）。
+    wakeUpOnMissingSession: false,
   },
   // 群聊上下文：喂给 agent 的「最近若干条群消息」窗口。
   // 官方 dsh-qqbot 的 historyBuffer 回答完一条就把缓冲清空，且只在真 @ 时注入，
@@ -830,6 +832,8 @@ export function normalizeConfig(input = {}) {
       hoursStart: intIn(idle.hoursStart, DEFAULT_CONFIG.idle.hoursStart, ...LIMITS.idleHourStart),
       hoursEnd: intIn(idle.hoursEnd, DEFAULT_CONFIG.idle.hoursEnd, ...LIMITS.idleHourEnd),
       catchUpOnStart: idle.catchUpOnStart !== false,
+      // 实验开关：只认严格 true，默认关。
+      wakeUpOnMissingSession: idle.wakeUpOnMissingSession === true,
     },
     history: {
       // 跨版本兼容：main 不实现注入通道，但档位值要原样留住（口径同 beta）。

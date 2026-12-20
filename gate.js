@@ -102,6 +102,8 @@ function createState() {
     startedAt: Date.now(),
     /** dsh-qqbot 的 SessionManager（见 installSessionCapture：patch getOrCreate 捕获） */
     sessionManager: null,
+    /** 冷场拿不到 manager 时置位：下一条放行的真人群消息会消耗它（语义判定会跳过并强制放行以唤醒官方建会话） */
+    wakeUpRequested: false,
     /** loader 里官方 sendFile 白名单的原始配置（同步受管目录时作基线，别覆盖用户配置） */
     officialSendFile: null,
     /** 正在触发主动发言的群：30 秒扫一轮，别让同一群排队撞两次 */
@@ -234,6 +236,12 @@ function applyConfig(target, config) {
   target.idle = config?.idle !== null && typeof config?.idle === 'object'
     ? { ...DEFAULT_CONFIG.idle, ...config.idle }
     : { ...DEFAULT_CONFIG.idle }
+  // 实验开关没开、冷场关掉、或不在语义模式时，之前请求的唤醒不能留到以后误触发。
+  if (target.mode !== 'semantic'
+    || target.idle.enabled !== true
+    || target.idle.wakeUpOnMissingSession !== true) {
+    active().wakeUpRequested = false
+  }
   // 关掉冷场时把每群状态一起清掉：日计数、冷却、待补回的消息都不该跨配置残留，
   // 否则「关了再开」会继承上次的计数，看起来像少了次数。
   if (target.idle.enabled !== true) target.idleTracker.reset()
@@ -1564,6 +1572,16 @@ async function shouldAnswer(target, ctx) {
     }
 
     if (target.mode === 'semantic' && typeof target.judge === 'function') {
+      // 唤醒式放行：待用标志在这里同步认领，下一条走到语义判定的消息不再调 judge，
+      // 无论本来会判成回复还是不回复都直接放行。先认领再执行，避免并发消息一起放行。
+      if (target.idle?.enabled === true
+        && target.idle?.wakeUpOnMissingSession === true
+        && active().wakeUpRequested === true) {
+        active().wakeUpRequested = false
+        allow = true
+        reason = 'wake-up'
+        return true
+      }
       try {
         const verdict = await target.judge(ctx)
         allow = verdict === true
@@ -1585,6 +1603,13 @@ async function shouldAnswer(target, ctx) {
     reason = 'error-fail-open'
     return true
   } finally {
+    // 所有真正放行的真人入站消息都在这里统一消耗待用唤醒：@、唤醒词、斜杠、引用、
+    // all、语义放行、私聊等路径不必各自清；被拦下的 bot 回声 / 图片拦截 allow=false，
+    // 不会误清。以后新增放行分支只要仍走这里就自动覆盖。
+    const guardMsg = ctx?.message
+    if (guardMsg !== undefined && guardMsg !== null && guardMsg.senderIsBot !== true && allow === true) {
+      active().wakeUpRequested = false
+    }
     report(target, ctx, allow, reason, images, errorText)
   }
 }
@@ -1909,6 +1934,8 @@ function patchSessionModule(mod, logger) {
     try {
       const target = active()
       target.sessionManager = this
+      // 会话已经拿到，之前请求的唤醒不再需要，避免以后误放行。
+      target.wakeUpRequested = false
       noteWorkspaceOf(target, this)
     } catch {
       // 存不下不影响这次会话
@@ -2126,6 +2153,12 @@ async function scanIdle(target, logger) {
     // （`idle.cooldownMinutes`，默认 60 分钟）都不再重试。manager 缺失是插件自己的状态问题
     // （捕获时机没到），不是「这条消息处理失败」，一次错过不该冻结一小时。
     if (manager === null || typeof manager.getOrCreate !== 'function') {
+      // 请求下一条消息唤醒。必须放在 logIdleOnce 之外，避免被它的去重表吞掉重试。
+      if (target.mode === 'semantic'
+        && target.idle?.enabled === true
+        && target.idle?.wakeUpOnMissingSession === true) {
+        active().wakeUpRequested = true
+      }
       logIdleOnce(target, groupId, decision, 'no-session-manager', now)
       continue
     }
@@ -2236,12 +2269,26 @@ const IDLE_FIRE_FAIL_TEXT = {
  *
  * @returns `{ ok, reason?, message }`：`message` 是给人看的一句话，页面直接显示。
  */
-async function fireIdleNow(target, groupId) {
+async function fireIdleNow(target, groupId, options = {}) {
   const fail = (reason, message) => ({ ok: false, reason, message })
   if (target.idle?.enabled !== true) return fail('disabled', IDLE_FIRE_FAIL_TEXT.disabled)
   const manager = target.sessionManager
   if (manager === null || manager === undefined || typeof manager.getOrCreate !== 'function') {
-    return fail('no-session-manager', IDLE_FIRE_FAIL_TEXT['no-session-manager'])
+    const wakeUpEnabled = target.mode === 'semantic' && target.idle?.wakeUpOnMissingSession === true
+    if (wakeUpEnabled && options?.wakeUp === true) {
+      active().wakeUpRequested = true
+      return {
+        ok: true,
+        reason: 'wake-up-armed',
+        message: '已准备放行下一条消息：下一条群消息不会经过语义判定，直接交给 agent 处理一次，用来让官方建立会话。',
+      }
+    }
+    return {
+      ok: false,
+      reason: 'no-session-manager',
+      message: IDLE_FIRE_FAIL_TEXT['no-session-manager'],
+      ...(wakeUpEnabled ? { canWakeUp: true } : {}),
+    }
   }
   const ring = target.historyRing.list(groupId)
   const last = ring.length > 0 ? ring[ring.length - 1] : null
@@ -2850,7 +2897,7 @@ async function runGate(ctx, suite) {
   try {
     suite.setIdleHooks?.({
       groups: () => idleGroupOptions(active()),
-      fireNow: (groupId) => fireIdleNow(active(), groupId),
+      fireNow: (groupId, options) => fireIdleNow(active(), groupId, options),
     })
   } catch {
     // 套件版本老（没有 setIdleHooks）就只是少一个按钮
@@ -2996,7 +3043,7 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   },
   // 设置页「立即回复」的两半：群候选 + 现在触发一次（测试直接打这两条）。
   idleGroupOptions: () => idleGroupOptions(active()),
-  fireIdleNow: (groupId) => fireIdleNow(active(), groupId),
+  fireIdleNow: (groupId, options) => fireIdleNow(active(), groupId, options),
   /** 冷场窗口内的「不接」判定（发送前兜底用，见 isIdleLabel）。 */
   isIdleLabel: (scope, targetId, text) => isIdleLabel(active(), scope, targetId, text),
   // 造官方 user 消息要宿主 llm：测试里注入假模块，省得依赖真实宿主安装。
