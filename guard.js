@@ -432,6 +432,34 @@ export function groupAllowedTools(allow) {
 }
 
 /**
+ * 群聊当前实际生效的放行清单（按 `guard.allow` 原顺序，扣掉 `guard.deny`）。
+ *
+ * 给「群聊可用工具列表」提示段用：和 `permissionDenial` 同一份配置、同一套缺省，
+ * 不另算一份；`agent/created` 的 restrict、保存流程的物化都不影响这里读到的值。
+ * 不判工具是否真的注册/可见——那是调用方拿到宿主可见工具表之后再求交的事。
+ */
+export function effectiveGroupTools(guard) {
+  const g = guard !== null && typeof guard === 'object' ? guard : {}
+  const deny = Array.isArray(g.deny) ? g.deny : []
+  return [...groupAllowedTools(g.allow)]
+    .filter((tool) => typeof tool === 'string' && tool !== '')
+    .filter((tool) => !deny.includes(tool))
+}
+
+/**
+ * 这个 agent 是不是群聊会话。
+ *
+ * 口径与 `apply()` 里 `tools.guard()` 判 read_image 记录时一致：优先官方会话身份
+ * （`noteQqSession` 记的 scope），没身份时退回正文前缀标记（`markGroupAgent`）。
+ */
+export function isGroupAgent(agent) {
+  if (agent === null || typeof agent !== 'object') return false
+  const identity = sessionIdentities().get(agent)
+  if (identity?.kind === 'group') return true
+  return groupAgents().has(agent)
+}
+
+/**
  * 群聊 agent 的工具白名单判断：返回拒绝理由，或 undefined（放行）。
  * 非群聊 agent 一律放行——判定只看「这个 agent 是不是在群里说过话」。
  */

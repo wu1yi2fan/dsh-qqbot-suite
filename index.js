@@ -78,7 +78,7 @@ import { newAssembler, setHostLlm, userMessageOf } from './host.js'
 import { COLD_START_PROMPT, COLD_START_SECTION_NAME, isColdStart, logStampOf } from './idle.js'
 // 群聊放行清单的唯一算法在 guard.js：设置页要显示「实际生效的清单」，
 // 不能在前端或这里再拼一遍（否则改了一边就会对不上）。
-import { groupAllowedTools } from './guard.js'
+import { effectiveGroupTools, groupAllowedTools, isGroupAgent } from './guard.js'
 // 「机器人名字」自动获取复用 self.js 的取资料函数：同一条凭据链路、同一份缓存。
 // 门槛用 isSelfActive()（self 子插件是否启用，插件页面控制），不再读配置开关。
 import { getBotProfile, isSelfActive } from './self.js'
@@ -318,6 +318,71 @@ function installColdStartPrompt(ctx, suite) {
     })
   } catch (error) {
     ctx.logger?.warn?.(`[qqbot-suite] cold-start prompt unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * 群聊「当前可用工具列表」提示段。
+ *
+ * 为什么要有：群提示词里写死的工具名单会跟实际放行失配（`image.mode` 切到
+ * `placeholder` 后 `read_image` 已不在 allow 里，提示词却还说能用 → 模型调用 →
+ * guard 拒 → 官方插件把 ❌ 报错贴进群，2026-12-19 08:48 实证）。这里每一步按当前
+ * 配置现算，名单只写工具名，不写介绍（第三方工具也会进清单，介绍写不全区）。
+ *
+ * 写法沿用 `installColdStartPrompt`（宿主推荐 `systemPrompt.section()`，provider
+ * 每步求值，不挂 `system-prompt/assemble`）：
+ * - `order: 470`：紧跟在官方 `qqbot:extra`（groupPrompt，460）之后、「以此为准」指的就是它；
+ * - 非群聊返回空串（不注入）；群聊清单为空不能返回空串，要明说「（无）」；
+ * - 清单来源与 guard 判定同源：`effectiveGroupTools(config.guard)` 再与宿主
+ *   `tools.getAll(agent)` 求交，滤掉「在 allow 里但没注册」的死条目（如 vision 没开
+ *   时的 `qqbot_describe_image`）。拿不到可见工具表时退回配置清单。
+ * - 文案固定为「前缀 + 逗号分隔」，不走 `PROMPT_ITEMS`/`promptOverrides`：格式是
+ *   被模型直接读出名单的结构，不是可自由改写的整句文案。
+ */
+const GROUP_TOOLS_SECTION_NAME = 'qqbot:group-tools'
+const GROUP_TOOLS_ORDER = 470
+const GROUP_TOOLS_PREFIX = '当前可用工具列表：'
+const GROUP_TOOLS_NONE = '（无）'
+
+function installGroupToolsPrompt(ctx, suite) {
+  try {
+    const service = ctx.get('systemPrompt')
+    if (typeof service?.section !== 'function') {
+      ctx.logger?.warn?.('[qqbot-suite] systemPrompt.section unavailable, group tool list prompt disabled')
+      return
+    }
+    service.section({
+      name: GROUP_TOOLS_SECTION_NAME,
+      order: GROUP_TOOLS_ORDER,
+      interpolate: false,
+      text: (context) => {
+        try {
+          const agent = context?.agent ?? context?.scope
+          if (!isGroupAgent(agent)) return ''
+          const config = suite?.current?.() ?? {}
+          let names = effectiveGroupTools(config.guard)
+          const tools = safeGet(ctx, 'tools')
+          if (names.length > 0 && typeof tools?.getAll === 'function') {
+            try {
+              const visible = tools.getAll(agent)
+              if (Array.isArray(visible)) {
+                const visibleNames = new Set(
+                  visible.map((tool) => tool?.name).filter((toolName) => typeof toolName === 'string'),
+                )
+                names = names.filter((toolName) => visibleNames.has(toolName))
+              }
+            } catch {
+              // 可见工具表拿不到（root 未加载等）就退回配置清单：宁可多列，也别吞掉整段
+            }
+          }
+          return `${GROUP_TOOLS_PREFIX} ${names.length > 0 ? names.join(', ') : GROUP_TOOLS_NONE}`
+        } catch {
+          return ''
+        }
+      },
+    })
+  } catch (error) {
+    ctx.logger?.warn?.(`[qqbot-suite] group tool list prompt unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
@@ -2939,6 +3004,7 @@ export function apply(ctx, config = {}) {
   startMediaPruner(ctx, suite)
   watchMediaRefs(ctx, suite)
   installColdStartPrompt(ctx, suite)
+  installGroupToolsPrompt(ctx, suite)
   ctx.logger?.info?.(`[qqbot-suite] settings: ${suite.paths.settings}`)
   // 启动时把「这一轮到底带了什么配置」记一条：重载后配置没换是常见坑
   // （模块重跑了但服务实例还是旧的），有这条一眼能看出来。
@@ -2982,6 +3048,8 @@ export const __test = process.env.QQBOT_SUITE_DEV === '1'
   resetMediaRefs,
   // 冷场那一轮的系统提示词例外（接线本身也测：section 注册 + 没标记时返回空串）
   installColdStartPrompt,
+  // 群聊「当前可用工具列表」提示段（接线本身也测：注册 + 群/私聊判定 + 清单现算）
+  installGroupToolsPrompt,
   // 宿主 LLM 调用：官方 BlockAssembler 收流 + createUserMessage 造消息
   collectStream,
   userMessageOf,
