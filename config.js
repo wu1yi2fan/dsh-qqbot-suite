@@ -66,15 +66,26 @@ export function applyPromptOverrides(text, overrides) {
   return out
 }
 
-/** 只收 PROMPT_CATALOG 里登记过的 id，空串表示「用内置原文」。 */
+/**
+ * 跨版本兼容的提示词 id（main 有、beta 没有）：`guard.path`。
+ *
+ * beta 没有路径拦截，但设置页的覆盖是**整份替换**（见 index.js save），
+ * 若这里不收它，main 下写的覆盖会在 beta 保存时被抹掉。收进来只是留住值，
+ * beta 侧 applyPromptOverrides 不会用到它，切回 main 才生效。
+ * 只列已登记的跨版本字段，未知键一律丢弃；main 新增可覆盖条目时要同步加进来。
+ */
+const COMPAT_PROMPT_IDS = ['guard.path']
+
+/** 只收 PROMPT_CATALOG + 兼容 id 里登记过的 id，空串表示「用内置原文」。 */
 function cleanPromptOverrides(input) {
   const out = {}
-  for (const item of PROMPT_CATALOG) {
-    const value = input[item.id]
+  const ids = [...PROMPT_CATALOG.map((item) => item.id), ...COMPAT_PROMPT_IDS]
+  for (const id of ids) {
+    const value = input[id]
     if (typeof value !== 'string') continue
     const text = value.trim()
     if (text === '') continue
-    out[item.id] = text.length > PROMPT_OVERRIDE_MAX ? text.slice(0, PROMPT_OVERRIDE_MAX) : text
+    out[id] = text.length > PROMPT_OVERRIDE_MAX ? text.slice(0, PROMPT_OVERRIDE_MAX) : text
   }
   return out
 }
@@ -270,6 +281,12 @@ export function findOutOfRange(input) {
 export const DEFAULT_GROUP_TOOLS = ['web_search']
 
 /**
+ * 普通私聊用户允许工具的默认值（与 main 口径一致）。
+ * beta 不实现私聊白名单行为，只在配置层保留字段，避免共用 settings.json 时被归一化丢掉。
+ */
+export const DEFAULT_PRIVATE_TOOLS = ['web_search']
+
+/**
  * 自动条目的固定名单。这三个名字不归用户手工维护：
  *   - `read_image`、`qqbot_describe_image` 跟图片模式走（`image.mode = 'agent'` 时才有意义，
  *     其它档位下图片根本不会到 agent 手上）；
@@ -416,6 +433,10 @@ export const DEFAULT_CONFIG = {
     deny: [],
     // 群聊放行清单，空数组 = 群里不给任何工具（read_image 另按图片模式追加）。
     allow: [...DEFAULT_GROUP_TOOLS],
+    // 私聊特权用户与普通私聊允许工具：beta 只保留值、不实现行为，
+    // 保证 main 写的配置在 beta 保存后不被抹掉（见 AGENTS 跨树共有配置字段）。
+    privilegedUsers: [],
+    privateAllow: [...DEFAULT_PRIVATE_TOOLS],
   },
   // 冷场处理（见 idle.js），三种模式共用同一个触发器
   // （最后一条是被语义判「不回」的那条 + 安静超过 minutes 分钟），区别只在触发后的动作：
@@ -441,6 +462,8 @@ export const DEFAULT_CONFIG = {
     // 重启后要不要把「启动前收到、当时没回」的消息补上。
     // 历史环是落盘的，重启会回填，默认就接着处理它们；关掉则重启即作废。
     catchUpOnStart: true,
+    // 实验开关字段：beta 不实现行为，只保留字段避免共用 settings.json 时被归一化丢掉。
+    wakeUpOnMissingSession: false,
   },
   // 群聊上下文：喂给 agent 的「最近若干条群消息」窗口。
   // 官方 dsh-qqbot 的 historyBuffer 回答完一条就把缓冲清空，且只在真 @ 时注入，
@@ -785,6 +808,10 @@ export function normalizeConfig(input = {}) {
       deny: cleanList(guard.deny, 100),
       // 缺省（没这个键）用默认清单；显式空数组就是「群里什么工具都不给」。
       allow: cleanList(guard.allow ?? DEFAULT_CONFIG.guard.allow, 50),
+      // 跨版本兼容字段（main 的私聊黑白名单）：只保留值、beta 不实现行为；
+      // 缺省用默认值，显式空数组保持为空，清洗口径与 main 一致。
+      privilegedUsers: cleanIds(guard.privilegedUsers, 100),
+      privateAllow: cleanList(guard.privateAllow ?? DEFAULT_CONFIG.guard.privateAllow, 50),
     },
     idle: {
       // 默认关：只有设置页明确打开才生效。
@@ -811,6 +838,8 @@ export function normalizeConfig(input = {}) {
       hoursStart: intIn(idle.hoursStart, DEFAULT_CONFIG.idle.hoursStart, ...LIMITS.idleHourStart),
       hoursEnd: intIn(idle.hoursEnd, DEFAULT_CONFIG.idle.hoursEnd, ...LIMITS.idleHourEnd),
       catchUpOnStart: idle.catchUpOnStart !== false,
+      // 实验开关字段：只保留值，beta 不实现对应行为。
+      wakeUpOnMissingSession: idle.wakeUpOnMissingSession === true,
     },
     history: {
       // 三选一；非法值（手改 settings.json 写错的）一律退回 `body`，

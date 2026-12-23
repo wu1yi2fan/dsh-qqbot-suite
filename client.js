@@ -108,7 +108,6 @@ window.__ModuleLoader__.load({
 }
 /* 页签下面紧跟的第一个分组名，不用再空出 26px（页签自己有一段留白）。 */
 .qs-tabs + .qs-panel > .qs-sec { padding-top: 8px; }
-.qs-sec-hint { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
 
 .qs-row {
   display: flex; align-items: center; gap: 8px; padding: 16px 0;
@@ -118,11 +117,11 @@ window.__ModuleLoader__.load({
 .qs-row-stack { flex-direction: column; align-items: stretch; gap: 10px; }
 .qs-row-stack .qs-rowtext { padding-right: 0; }
 .qs-title { color: var(--dsw-alias-label-primary, #0f1115); font-size: 14px; font-weight: 400; line-height: 22px; }
-.qs-desc { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; font-weight: 400; line-height: 18px; }
+.qs-desc { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; font-weight: 400; line-height: 18px; white-space: pre-line; }
 .qs-ctrl { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .qs-note { margin: 0; color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
 /* 「立即回复」失败原因：和 qs-field-err 同色，但要能换行（原因经常是一整句）。 */
-.qs-note-err { margin: 0; color: var(--dsw-alias-state-error-primary, #b42318); font-size: 12px; line-height: 18px; }
+.qs-note-err { margin: 0; color: var(--dsw-alias-state-error-primary, #b42318); font-size: 12px; line-height: 18px; white-space: pre-line; }
 /* 保存条吸底：页签切来切去，保存按钮必须一直在手边。 */
 .qs-foot {
   position: sticky; bottom: 0; z-index: 2;
@@ -174,7 +173,7 @@ window.__ModuleLoader__.load({
 .qs-numfield { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .qs-field-err {
   color: var(--dsw-alias-state-error-primary, #b42318);
-  font-size: 12px; line-height: 16px; white-space: nowrap;
+  font-size: 12px; line-height: 16px; white-space: pre-line;
 }
 /* 单位后缀（秒 / 分钟 / 条 / token）：始终跟数字同一行。
    「分钟」两个汉字在 flex 里是可断行的（min-content 只有一个字宽），空间一紧就折成两行。 */
@@ -249,7 +248,7 @@ window.__ModuleLoader__.load({
 }
 @media (max-width: 640px) { .qs-status { grid-template-columns: 1fr; gap: 2px 0; } }
 .qs-status-key { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; padding-top: 1px; }
-.qs-status-val { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; }
+.qs-status-val { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; white-space: pre-line; }
 .qs-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--dsw-alias-label-secondary, #61666b); }
 
 .qs-msg { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #81858c); }
@@ -258,29 +257,34 @@ window.__ModuleLoader__.load({
 .qs-msg-warn { color: var(--dsw-alias-state-warn-primary, #9a6700); }
 .qs-warn {
   margin: 0; padding: 9px 11px; border-radius: var(--dsw-radius-md, 8px);
-  font-size: 12px; line-height: 18px;
+  font-size: 12px; line-height: 18px; white-space: pre-line;
   color: var(--dsw-alias-state-warn-primary, #8a5a00);
   background: var(--dsw-alias-bg-module-platform, rgba(154,103,0,.08));
 }
-.qs-star {
-  margin-left: 3px; font-weight: 700; cursor: help;
-  color: var(--dsw-alias-state-warn-primary, #9a6700);
-}
-
-/* 行标题后面的「?」：悬停/聚焦弹出官方 Tooltip；拿不到原语时退回原生 title。
-   扁平：没有底色和描边，只靠颜色变化表示可点。 */
+/* 标题/分组名后面的「?」说明钮：对齐 Harness 模型设置的原生 helpButton
+   （16×16 圆环 + 0.5px 描边 + 字符 ?），气泡走官方 Tooltip（右侧弹出、点击钉住、挂到 body）。
+   拿不到 Tooltip 原语时退回原生 title。 */
 .qs-hint {
   display: inline-flex; align-items: center; justify-content: center;
   box-sizing: border-box; width: 16px; height: 16px; margin-left: 4px; padding: 0;
-  border: none; background: none; vertical-align: -2px;
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(0,0,0,.15));
+  border-radius: 50%; corner-shape: round;
+  background: transparent; vertical-align: -2px;
   color: var(--dsw-alias-label-tertiary, #81858c);
-  font: inherit; font-size: 12px; line-height: 16px; cursor: help;
+  font: inherit; font-size: 11px; line-height: 15px; text-align: center; cursor: help;
 }
-.qs-hint:hover, .qs-hint:focus-visible { color: var(--dsw-alias-label-primary, #0f1115); }
 .qs-hint:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d6bfe));
-  outline-offset: 1px; border-radius: var(--dsw-radius-sm, 4px);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  border-color: var(--dsw-alias-label-tertiary, #81858c);
 }
+@media (hover: hover) {
+  .qs-hint:hover {
+    color: var(--dsw-alias-label-primary, #0f1115);
+    border-color: var(--dsw-alias-label-tertiary, #81858c);
+  }
+}
+/* 给不转发 ref 的原语（如 Pill）包一层宿主 span，供官方 Tooltip 挂 ref 与事件。 */
+.qs-tip-anchor { display: inline-flex; align-items: center; }
 
 /* 语义调试 / 漏判标记 */
 .qs-block { display: flex; flex-direction: column; gap: 10px; padding: 16px 0; border-bottom: .5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.08)); }
@@ -546,6 +550,9 @@ window.__ModuleLoader__.load({
       .map((line) => line.trim())
       .filter((line) => line !== '')
 
+    // 展示型分段文案：一段一项，'' 表示空行；渲染交给 pre-line 容器。
+    const lines = (...parts) => parts.flat().join('\n')
+
     /** 列表里的时间戳：一律「月-日 时:分」，跨天看也不会错位。 */
     function fmtAt(at) {
       if (!Number.isFinite(at) || at <= 0) return '—'
@@ -600,23 +607,38 @@ window.__ModuleLoader__.load({
      * `ok` 是「有没有真的发到群里」，跟「该不该回」是两件事，别和上周的判定混着看。
      */
     function idleRowLabel(item) {
+      // 沉默记录（出站拦截）：Agent 自己决定不说，不是故障。
+      // 保留 reason 和被拦下的原文方便排查，细节看 debug.log。
+      if (item?.kind === 'drop') {
+        const reason = typeof item?.reason === 'string' && item.reason !== '' ? item.reason : '未知'
+        const dropText = typeof item?.text === 'string' && item.text !== '' ? ` 「${item.text}」` : ''
+        return `机器人选择沉默 · ${reason}${dropText}`
+      }
       // 链式第二步（补回发过、没人接、再找话题）单独认出来，不然事后分不清
       // 「冷场找的话」和「接完话没人接又找的」。
       const kind = item?.kind === 'missed'
-        ? '回复被语义识别拦截的消息'
+        ? '回复被语义拦截的消息'
         : item?.kind === 'chat'
-          ? (item?.reason === 'chain' ? '接话没人接，找话题' : '自己找话')
-          : item?.kind === 'drop'
-            ? '占位符被拦下'
-            : '主动发言'
+          ? (item?.reason === 'chain' ? '接话没人接，找话题' : '找话题')
+          : '主动发言'
       // 手动点「立即回复」的那几次要认出来，否则事后分不清「它自己开的口」和「我让它开的口」。
       const by = item?.trigger === 'manual' ? '（手动）' : ''
-      const outcome = item?.ok === true ? '已发出' : `没发出去（${item?.reason ?? '未知'}）`
+      // `ok` 只表示「这一轮成功交给了 Agent」，后面说不说、说什么由它自己定
+      // （空输出、被拦下的占位符会另记一条「机器人选择沉默」）。不能写「已发出」，
+      // 否则后面拼的原消息会被读成 Agent 发出去的话。
+      const outcome = item?.ok === true ? '已唤起 Agent' : `没发出去（${item?.reason ?? '未知'}）`
       const who = typeof item?.name === 'string' && item.name !== ''
         ? item.name
         : (typeof item?.sender === 'string' ? item.sender : '')
-      const text = typeof item?.text === 'string' && item.text !== '' ? `「${item.text}」` : ''
-      return `${kind}${by} · ${outcome}${who === '' ? '' : ` · ${who}`}${text === '' ? '' : ` ${text}`}`
+      // `who` / `text` 是触发这次冷场的**群友原消息**，不是 Agent 说的话。
+      // 行内 `qs-status-val` 是 white-space: pre-line，所以这里的 `\n` 会真换行：
+      // 触发类型和结果在第一行，`原消息` 紧跟在后面，发送者和原文换到下一行，
+      // 避免原消息被读成 Agent 说的话。
+      const hasText = typeof item?.text === 'string' && item.text !== ''
+      const source = who === '' && !hasText
+        ? ''
+        : ` · 原消息\n${who}${hasText ? `${who === '' ? '' : ' '}「${item.text}」` : ''}`
+      return `${kind}${by} · ${outcome}${source}`
     }
 
     // ── 内置原语 + 兜底 ───────────────────────────────────────────────
@@ -641,24 +663,29 @@ window.__ModuleLoader__.load({
     }
 
     function Toggle(props) {
-      if (hasPrimitive('Switch')) {
-        return h(ui.Switch, {
-          checked: props.checked === true,
-          onChange: (next) => props.onChange(next),
-          label: props.label ?? '',
-          title: props.title,
-        })
-      }
-      // 兜底：和内置 Switch 同样的几何（36×20、thumb 16）与 aria 语义。
-      return h('button', {
-        type: 'button',
-        role: 'switch',
-        'aria-checked': props.checked === true,
-        'aria-label': props.label ?? '',
-        title: props.title,
-        className: 'qs-switch',
-        onClick: () => props.onChange(props.checked !== true),
-      }, h('span', { className: 'qs-switch-thumb', 'aria-hidden': 'true' }))
+      const tip = typeof props.title === 'string' ? props.title : ''
+      const useTooltip = tip !== '' && hasPrimitive('Tooltip')
+      const nativeTitle = hasPrimitive('Tooltip') ? undefined : props.title
+      const node = hasPrimitive('Switch')
+        ? h(ui.Switch, {
+            checked: props.checked === true,
+            onChange: (next) => props.onChange(next),
+            label: props.label ?? '',
+            title: nativeTitle,
+          })
+        // 兜底：和内置 Switch 同样的几何（36×20、thumb 16）与 aria 语义。
+        : h('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': props.checked === true,
+            'aria-label': props.label ?? '',
+            title: nativeTitle,
+            className: 'qs-switch',
+            onClick: () => props.onChange(props.checked !== true),
+          }, h('span', { className: 'qs-switch-thumb', 'aria-hidden': 'true' }))
+      if (!useTooltip) return node
+      // ui.Switch 是不转发 ref 的普通函数组件，外层套宿主 span 给 Tooltip 当锚点。
+      return withTip(h('span', { className: 'qs-tip-anchor' }, node), tip, { openOnClick: false })
     }
 
     function Tag(props) {
@@ -731,48 +758,71 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** 带星号的项：只在建会话时读一次，改完要 /new 重开会话才生效。 */
+    /** 原需星号标注的项：与行 hint 共用同款「?」说明钮，说明改完要 /new 重开会话才生效。 */
     function Star() {
-      return h('span', { className: 'qs-star', title: '在群聊中@机器人发送 /new 指令重开会话后生效' }, '*')
+      return h(Hint, {
+        text: '在群聊中@机器人发送 /new 指令重开会话后生效',
+        label: '重开会话后生效：详细说明',
+      })
     }
 
     /**
-     * 行标题后面的「?」：详细说明走 Harness 内置的 Tooltip（悬停 / 键盘聚焦弹出，
-     * 点一下还能钉住慢慢读——说明都比较长）。拿不到原语就退回原生 title，
-     * 保证说明永远读得到，页面也不会因为缺组件白屏。
+     * 标题/分组名后面的「?」：照抄 Harness 模型设置的原生 helpButton + Tooltip 组合
+     * （右侧弹出、悬停/聚焦零延迟、点一下钉住气泡、气泡挂到 body 不被滚动容器裁掉）。
+     * 拿不到 Tooltip 原语就退回原生 title，保证说明永远读得到。
      */
     function Hint(props) {
       const text = props.text ?? ''
-      const icon = Icon('IconInfoOutlineRegular', 14)
-      const glyph = icon ?? '?'
       if (hasPrimitive('Tooltip')) {
         return h(ui.Tooltip, {
           label: text,
-          side: 'top',
-          maxWidth: 340,
-          // 设置页在一个可滚动容器里，气泡挂到 body 上才不会被裁掉。
+          side: 'right',
+          delayMs: 0,
+          focusDelayMs: 0,
           portal: true,
-          // 信息按钮：点一下钉住气泡，Esc / 再点一下 / 点别处关闭。
           openOnClick: true,
         }, h('button', {
           type: 'button',
           className: 'qs-hint',
           'aria-label': props.label ?? '详细说明',
-        }, glyph))
+        }, '?'))
       }
       return h('button', {
         type: 'button',
         className: 'qs-hint',
         title: text,
         'aria-label': props.label ?? '详细说明',
-      }, glyph)
+      }, '?')
     }
 
-    /** 分组标题：对应 Harness 设置页里的「外观」那一行。 */
+    /**
+     * 给非「?」入口（状态徽标、标签、操作按钮）挂官方深色 Tooltip。
+     * anchor 必须是能接 ref 和鼠标/焦点事件的元素（原生标签或 forwardRef 原语）；
+     * 普通函数组件先包一层 .qs-tip-anchor 宿主 span。拿不到 Tooltip 原语时原样返回，
+     * 由调用方保留在元素上的原生 title 兜底。
+     */
+    function withTip(anchor, text, opts) {
+      if (text === undefined || text === null || text === '' || !hasPrimitive('Tooltip')) return anchor
+      return h(ui.Tooltip, {
+        ...(anchor.key !== null && anchor.key !== undefined ? { key: anchor.key } : {}),
+        label: text,
+        side: (opts && opts.side) || 'top',
+        delayMs: 0,
+        focusDelayMs: 0,
+        portal: true,
+        maxWidth: 340,
+        openOnClick: opts?.openOnClick === true,
+      }, anchor)
+    }
+
+    /** 分组标题：对应 Harness 设置页里的「外观」那一行；有 hint 时在标题右侧放同款「?」说明钮。 */
     function GroupTitle(props) {
       return h('div', { className: 'qs-sec' },
         props.title,
-        props.hint ? h('div', { className: 'qs-sec-hint' }, props.hint) : null
+        props.hint ? h(Hint, {
+          text: props.hint,
+          label: typeof props.title === 'string' ? `${props.title}：详细说明` : '详细说明',
+        }) : null
       )
     }
 
@@ -802,22 +852,25 @@ window.__ModuleLoader__.load({
      * .qs-mini 几乎重合，所以这次换过去没有版式变化。拿不到原语才退回 .qs-mini。
      */
     function ActionButton(props) {
-      if (hasPrimitive('Button')) {
-        return h(ui.Button, {
-          variant: props.variant ?? 'primary',
-          size: props.size,
-          disabled: props.disabled === true,
-          title: props.title,
-          onClick: props.onClick,
-        }, props.children)
-      }
-      return h('button', {
-        type: 'button',
-        className: 'qs-mini',
-        title: props.title,
-        disabled: props.disabled === true,
-        onClick: props.onClick,
-      }, props.children)
+      const tip = typeof props.title === 'string' ? props.title : ''
+      // 有官方 Tooltip 时不再把 title 透传给 button，避免系统原生气泡和深色气泡同时弹。
+      const nativeTitle = hasPrimitive('Tooltip') ? undefined : props.title
+      const node = hasPrimitive('Button')
+        ? h(ui.Button, {
+            variant: props.variant ?? 'primary',
+            size: props.size,
+            disabled: props.disabled === true,
+            title: nativeTitle,
+            onClick: props.onClick,
+          }, props.children)
+        : h('button', {
+            type: 'button',
+            className: 'qs-mini',
+            title: nativeTitle,
+            disabled: props.disabled === true,
+            onClick: props.onClick,
+          }, props.children)
+      return withTip(node, tip, { openOnClick: false })
     }
 
     /**
@@ -826,24 +879,29 @@ window.__ModuleLoader__.load({
      * 不必再拿一个 button 手写 data-on 描边。
      */
     function PressedPill(props) {
-      if (hasPrimitive('Pill')) {
-        return h(ui.Pill, {
-          active: props.active === true,
-          disabled: props.disabled === true,
-          title: props.title,
-          'aria-pressed': props.active === true,
-          onClick: props.onClick,
-        }, props.children)
-      }
-      return h('button', {
-        type: 'button',
-        className: 'qs-mini',
-        'data-on': props.active === true,
-        'aria-pressed': props.active === true,
-        disabled: props.disabled === true,
-        title: props.title,
-        onClick: props.onClick,
-      }, props.children)
+      const tip = typeof props.title === 'string' ? props.title : ''
+      const useTooltip = tip !== '' && hasPrimitive('Tooltip')
+      const nativeTitle = hasPrimitive('Tooltip') ? undefined : props.title
+      const node = hasPrimitive('Pill')
+        ? h(ui.Pill, {
+            active: props.active === true,
+            disabled: props.disabled === true,
+            title: nativeTitle,
+            'aria-pressed': props.active === true,
+            onClick: props.onClick,
+          }, props.children)
+        : h('button', {
+            type: 'button',
+            className: 'qs-mini',
+            'data-on': props.active === true,
+            'aria-pressed': props.active === true,
+            disabled: props.disabled === true,
+            title: nativeTitle,
+            onClick: props.onClick,
+          }, props.children)
+      if (!useTooltip) return node
+      // ui.Pill 是不转发 ref 的普通函数组件，外层套宿主 span 给 Tooltip 当锚点。
+      return withTip(h('span', { className: 'qs-tip-anchor' }, node), tip, { openOnClick: false })
     }
 
     /**
@@ -983,7 +1041,6 @@ window.__ModuleLoader__.load({
         'aria-checked': selected,
         'aria-label': props.label,
         className: `qs-cube${selected ? ' qs-cube-on' : ''}`,
-        title: props.desc,
         onClick: () => props.onSelect(props.value),
       },
         icon === null ? null : h('span', { className: 'qs-cube-icon', 'aria-hidden': 'true' }, icon),
@@ -2286,7 +2343,6 @@ window.__ModuleLoader__.load({
               value: item.value,
               name: item.short,
               label: item.name,
-              desc: item.desc,
               icon: item.icon,
               current: mode,
               onSelect: requestMode,
@@ -2306,7 +2362,11 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '消息合并' }),
         h(Row, {
           title: '合并多条消息',
-          hint: '将短时间内同一人发送到多条消息合并成一条交给Agent。\n开启后同一人发送到多条消息，间隔都在窗口时间内则会自动合并成一条。中途有人插嘴也不影响合并。如果@它，或者使用唤醒词、引用回复Agent，则会将已经合并的消息全部发送给Agent。最多合并五条消息。\n该功能会影响Agent回复速度。哪怕只发了一句话，Agent也会先等待窗口时间结束才开始回复。',
+          hint: lines([
+            '将短时间内同一人发送到多条消息合并成一条交给Agent。',
+            '开启后同一人发送到多条消息，间隔都在窗口时间内则会自动合并成一条。中途有人插嘴也不影响合并。如果@它，或者使用唤醒词、引用回复Agent，则会将已经合并的消息全部发送给Agent。最多合并五条消息。',
+            '该功能会影响Agent回复速度。哪怕只发了一句话，Agent也会先等待窗口时间结束才开始回复。',
+          ]),
           desc: '将短时间内同一人发送到多条消息合并成一条交给Agent',
           control: h(Toggle, {
             checked: mergeOn,
@@ -2318,7 +2378,10 @@ window.__ModuleLoader__.load({
 
         mergeOn ? h(Row, {
           title: '合并消息窗口时间',
-          hint: '设置合并消息的消息间隔事件。间隔小于窗口时间的消息会被自动合并为一条。\n只对没有直接点名Agent的消息生效。@、引用、消息中带唤醒词的消息将会立即发送给Agent。',
+          hint: lines([
+            '设置合并消息的消息间隔事件。间隔小于窗口时间的消息会被自动合并为一条。',
+            '只对没有直接点名Agent的消息生效。@、引用、消息中带唤醒词的消息将会立即发送给Agent。',
+          ]),
           desc: '设置合并消息的窗口时间。同一人发送的两条消息小于窗口时间则会合并。',
           control: h(NumberField, {
             id: 'qs-merge-seconds',
@@ -2374,9 +2437,11 @@ window.__ModuleLoader__.load({
         },
           h(Row, {
             title: '冷场主动发言',
-            hint: '触发条件：最后一条消息被语义识别判定为不回，且已经安静超过一定时间。\n'
-              + '触发后做什么由模式决定：只接上（补回那条）、只找话题，或接上后还没人接、再找一次话题。\n'
-              + '注意：开启后 Agent 仍然可能选择不回复（空输出 = 什么都不发）。',
+            hint: lines([
+              '触发条件：最后一条消息被语义识别判定为不回，且已经安静超过一定时间。',
+              '触发后做什么由模式决定：只接上（补回那条）、只找话题，或接上后还没人接、再找一次话题。',
+              '注意：开启后 Agent 仍然可能选择不回复（空输出 = 什么都不发）。',
+            ]),
             desc: '群里有人说话没被回、安静一段时间后，让 Agent 自己决定要不要接一句。默认关闭。',
             control: h(Toggle, { checked: idleOn, onChange: setIdleOn, label: '冷场主动发言' }),
           }),
@@ -2426,7 +2491,10 @@ window.__ModuleLoader__.load({
 
           idleOn ? h(Row, {
             title: '冷却时间',
-            hint: '触发冷场回复后，冷却一段时间，避免防冷场频繁触发。\n该功能与发言次数共同决定发言上限。无论先触发哪个限制，Agent当日都不会再次触发防冷场功能。',
+            hint: lines([
+              '触发冷场回复后，冷却一段时间，避免防冷场频繁触发。',
+              '该功能与发言次数共同决定发言上限。无论先触发哪个限制，Agent当日都不会再次触发防冷场功能。',
+            ]),
             desc: '触发防冷场功能后，冷却多久才能触发下一次。范围 1–240 分钟，默认 60。',
             control: h(NumberField, {
               id: 'qs-idle-cooldown',
@@ -2497,13 +2565,13 @@ window.__ModuleLoader__.load({
 
           idleOn ? h(Row, {
             title: '重启后补回之前的消息',
-            hint: [
+            hint: lines([
               '群聊历史是落盘的，重启会回填。开着的情况下，重启前最后那条「有人说话、但没回」的消息',
               '只要还没超过活跃时段和「3 小时内」的限度，就会被当成冷场补一次。',
               '',
               '关掉的话，只有本次启动之后收到的消息才会触发——重启期间的空档直接作废。',
               '平台不保留离线消息，所以无论开关如何，机器人在线时没收到的东西都补不回来。',
-            ].join('\n'),
+            ]),
             desc: idleCatchUp
               ? '重启后也处理启动前收到、当时没回的消息。'
               : '只处理本次启动之后收到的消息，重启前的记录不再补。',
@@ -2515,13 +2583,13 @@ window.__ModuleLoader__.load({
           idleOn ? h(Row, {
             stacked: true,
             title: '最近的主动发言',
-            hint: [
+            hint: lines([
               '这里只记「防冷场」触发的动作，不含普通回复；带「（手动）」的是点了下面「立即回复」的那几次。',
               '它不经过语义判定——要补回的那条本来就是语义判成「不用回」的，再过一遍永远是否决。',
               '',
               '「没发出去」一般是这几种：agent 觉得不用说话（空输出）、模型输出了「（沉默）」这类占位符被拦下、',
               '或者这一轮 agent 忙不过来。只保留最近 20 条；记录落盘在 logs/ 下（每行带时间戳），重启 / 重载都在。',
-            ].join('\n'),
+            ]),
             desc: '冷场触发不经过语义判断，所以单独记在这里，不计入「该不该回」的统计。',
             children: [
               h('div', {
@@ -2731,15 +2799,15 @@ window.__ModuleLoader__.load({
                     disabled: replaySaveBusy,
                     onChange: () => toggleReplayGroup(row.id),
                   }),
-                  h('span', {
+                  withTip(h('span', {
                     style: {
                       flex: 1,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
                     },
-                    title: row.id,
-                  }, row.label),
+                    title: hasPrimitive('Tooltip') ? undefined : row.id,
+                  }, row.label), row.id, { openOnClick: true }),
                 )),
             ),
           ],
@@ -2749,7 +2817,12 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '本地缓存管理' }),
         h(Row, {
           title: '缓存文件数',
-          hint: '保存后将按照设置立即清理一次，之后插件每分钟检查一次数量。从最早接收的文件开始清理。\n下载时间 5 分钟之内的不动，避免 Agent 正在看图时被清掉。机器人自己的头像不计数也不删。\n\n这个数同时决定「历史图片最多能召回几张」。',
+          hint: lines([
+            '保存后将按照设置立即清理一次，之后插件每分钟检查一次数量。从最早接收的文件开始清理。',
+            '下载时间 5 分钟之内的不动，避免 Agent 正在看图时被清掉。机器人自己的头像不计数也不删。',
+            '',
+            '这个数同时决定「历史图片最多能召回几张」。',
+          ]),
           desc: '官方插件每天清理一次图片缓存。加入数量限制避免接收大量图片。',
           control: h(NumberField, {
             id: 'qs-media-max',
@@ -2782,12 +2855,17 @@ window.__ModuleLoader__.load({
         }),
         h(Row, {
           title: '历史消息投放方式',
-          hint: '决定群历史以什么形式给到 Agent。\n\n拼进正文（默认）：历史记录拼接在消息正文里，和现状完全一样。\n\n'
-            + '注入历史：正文只保留本次收到的消息，群历史作为独立的消息事件注入到会话中，'
-            + '由 Agent 在每次生成前读到。图片仍走正文。\n\n'
-            + '全部注入：历史、图片、冷场策略全部改为注入，正文只保留本次消息。'
-            + '这是实验性档位，会改变 agent 看到消息的方式，出现异常请切回「拼进正文」。\n\n'
-            + '后两档为实验性功能，切换后立即生效（无需重启），可随时切回默认做对比。',
+          hint: lines([
+            '决定群历史以什么形式给到 Agent。',
+            '',
+            '拼进正文（默认）：历史记录拼接在消息正文里，和现状完全一样。',
+            '',
+            '注入历史：正文只保留本次收到的消息，群历史作为独立的消息事件注入到会话中，由 Agent 在每次生成前读到。图片仍走正文。',
+            '',
+            '全部注入：历史、图片、冷场策略全部改为注入，正文只保留本次消息。这是实验性档位，会改变 agent 看到消息的方式，出现异常请切回「拼进正文」。',
+            '',
+            '后两档为实验性功能，切换后立即生效（无需重启），可随时切回默认做对比。',
+          ]),
           desc: '选择群历史交给 Agent 的方式。',
           control: h(MenuSelect, {
             id: 'qs-hist-mode',
@@ -2844,7 +2922,14 @@ window.__ModuleLoader__.load({
         h(GroupTitle, { title: '回复消息类型' }),
         h(Row, {
           title: '回复消息类型',
-          hint: '决定Agent发送消息格式。\n官方插件默认使用Markdown格式发送消息。旧版QQ只能看到「暂不支持该消息类型，请用手机QQ查看」的提示。\n\n自动：自动判断消息格式。\n一律使用纯文本：所有消息以纯文本格式发送。\n一律 Markdown：官方插件行为。所有消息以Markdown格式发送。支持多种排版样式。',
+          hint: lines([
+            '决定Agent发送消息格式。',
+            '官方插件默认使用Markdown格式发送消息。旧版QQ只能看到「暂不支持该消息类型，请用手机QQ查看」的提示。',
+            '',
+            '自动：自动判断消息格式。',
+            '一律使用纯文本：所有消息以纯文本格式发送。',
+            '一律 Markdown：官方插件行为。所有消息以Markdown格式发送。支持多种排版样式。',
+          ]),
           desc: '选择消息发送格式。',
           control: h(MenuSelect, {
             id: 'qs-reply-format',
@@ -3172,53 +3257,54 @@ window.__ModuleLoader__.load({
                     // 否则那个标记在页面上既看不见、也取消不掉（旧版本两侧都给按钮留下的数据）。
                     const showReply = !answered || item.markedLabel === 'should-reply'
                     const showSilent = answered || item.markedLabel === 'should-not-reply'
+                    const textTip = item.text || ''
+                    const timeTip = Number.isFinite(item.at) ? new Date(item.at).toLocaleString() : ''
+                    const imageTip = item.image === undefined
+                      ? ''
+                      : `${item.image.count > 1 ? `共 ${item.image.count} 张，第一张：` : ''}${item.image.path}`
+                    const noteBadge = (key, cls, text, tip) => withTip(h('span', {
+                      key,
+                      className: cls,
+                      title: hasPrimitive('Tooltip') ? undefined : tip,
+                    }, text), tip, { openOnClick: true })
                     return h('div', {
                       className: `qs-miss-row${item.bot === true ? ' qs-miss-bot' : ''}${answered ? ' qs-miss-answered' : ''}`,
                       key: item.id,
                     },
-                    h('span', {
+                    withTip(h('span', {
                       className: 'qs-miss-time',
-                      title: Number.isFinite(item.at) ? new Date(item.at).toLocaleString() : '',
-                    }, fmtAt(item.at)),
+                      title: hasPrimitive('Tooltip') ? undefined : (timeTip || undefined),
+                    }, fmtAt(item.at)), timeTip, { openOnClick: true }),
                     h('span', { className: 'qs-miss-sender' }, item.sender || '某人'),
-                    h('span', { className: 'qs-miss-text', title: item.text }, item.text || '（空消息）'),
+                    withTip(h('span', {
+                      className: 'qs-miss-text',
+                      title: hasPrimitive('Tooltip') ? undefined : (textTip || undefined),
+                    }, item.text || '（空消息）'), textTip, { openOnClick: true }),
                     item.image === undefined
                       ? null
-                      : h('span', {
+                      : withTip(h('span', {
                           className: 'qs-miss-file',
-                          title: `${item.image.count > 1 ? `共 ${item.image.count} 张，第一张：` : ''}${item.image.path}`,
-                        }, item.image.file),
+                          title: hasPrimitive('Tooltip') ? undefined : imageTip,
+                        }, item.image.file), imageTip, { openOnClick: true }),
                     item.bot === true
                       ? [
-                          h('span', {
-                            key: 'bot',
-                            className: 'qs-miss-note',
-                            title: '机器人自己的发言：在列表里只作上下文，不能标注。',
-                          }, '机器人'),
+                          noteBadge('bot', 'qs-miss-note', '机器人',
+                            '机器人自己的发言：在列表里只作上下文，不能标注。'),
                           item.cold === true
-                            ? h('span', {
-                                key: 'cold',
-                                className: 'qs-miss-note qs-miss-cold',
-                                title: '这条是冷场触发的回复（自动补回 / 自己找话，或设置页「立即回复」）。'
-                                  + '在列表里只作上下文，不能标注。',
-                              }, '冷场')
+                            ? noteBadge('cold', 'qs-miss-note qs-miss-cold', '冷场',
+                                '这条是冷场触发的回复（自动补回 / 自己找话，或设置页「立即回复」）。'
+                                  + '在列表里只作上下文，不能标注。')
                             : null,
                         ]
                       : item.answered === true
-                        ? h('span', {
-                            className: 'qs-miss-note',
-                            title: '这条当时放行了（agent 已经回应过）。可以标「不回」记成反例：回了但其实不该回。',
-                          }, '已回')
+                        ? noteBadge('answered', 'qs-miss-note', '已回',
+                            '这条当时放行了（agent 已经回应过）。可以标「不回」记成反例：回了但其实不该回。')
                         : item.source === 'history'
-                          ? h('span', {
-                              className: 'qs-miss-note',
-                              title: '这条已经不在内存里了：标记时用聊天记录重建 system + prompt，不是当时逐字节的输入。',
-                            }, '重建')
+                          ? noteBadge('history', 'qs-miss-note', '重建',
+                              '这条已经不在内存里了：标记时用聊天记录重建 system + prompt，不是当时逐字节的输入。')
                           : item.source === 'log'
-                            ? h('span', {
-                                className: 'qs-miss-note',
-                                title: '来自语义日志：聊天记录落盘上线之前的判定，system + prompt 是当时逐字的。',
-                              }, '日志')
+                            ? noteBadge('log', 'qs-miss-note', '日志',
+                                '来自语义日志：聊天记录落盘上线之前的判定，system + prompt 是当时逐字的。')
                             : null,
                     item.bot === true
                       ? null
@@ -3342,15 +3428,15 @@ window.__ModuleLoader__.load({
                     disabled: slashSaveBusy,
                     onChange: () => toggleSlashSender(row.id),
                   }),
-                  h('span', {
+                  withTip(h('span', {
                     style: {
                       flex: 1,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
                     },
-                    title: row.id,
-                  }, row.label),
+                    title: hasPrimitive('Tooltip') ? undefined : row.id,
+                  }, row.label), row.id, { openOnClick: true }),
                 )),
             ),
             h('p', { className: 'qs-note', key: 'hint1' },
